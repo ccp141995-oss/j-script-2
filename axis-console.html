@@ -163,7 +163,8 @@
       Stored only in this browser's local storage — never sent anywhere but Anthropic / ElevenLabs directly. Don't share this file after entering keys.
     </p>
     <input id="anthropicKey" type="password" placeholder="Anthropic API key (sk-ant-…)" style="margin-bottom:8px;">
-    <input id="elevenKey" type="password" placeholder="ElevenLabs API key (optional)">
+    <input id="elevenKey" type="password" placeholder="ElevenLabs API key (optional — voice output)" style="margin-bottom:8px;">
+    <input id="deepgramKey" type="password" placeholder="Deepgram API key (optional — speech-to-text)">
     <button class="action" id="saveKeysBtn">💾 SAVE KEYS</button>
 
     <h3>BASE INSTRUCTIONS</h3>
@@ -202,6 +203,7 @@ const MODEL = "claude-sonnet-5";
 const keys = {
   anthropic: localStorage.getItem('fin_anthropic_key') || '',
   eleven: localStorage.getItem('fin_eleven_key') || '',
+  deepgram: localStorage.getItem('fin_deepgram_key') || '',
   baseInstructions: localStorage.getItem('fin_base_instructions') || '',
   voiceId: localStorage.getItem('fin_voice_id') || ''
 };
@@ -244,15 +246,19 @@ els.backdrop.onclick = closeDrawer;
 // ---------- API key handling ----------
 const anthropicKeyInput = document.getElementById('anthropicKey');
 const elevenKeyInput = document.getElementById('elevenKey');
+const deepgramKeyInput = document.getElementById('deepgramKey');
 anthropicKeyInput.value = keys.anthropic;
 elevenKeyInput.value = keys.eleven;
+deepgramKeyInput.value = keys.deepgram;
 
 document.getElementById('saveKeysBtn').onclick = ()=>{
   keys.anthropic = anthropicKeyInput.value.trim();
   keys.eleven = elevenKeyInput.value.trim();
+  keys.deepgram = deepgramKeyInput.value.trim();
   try{
     localStorage.setItem('fin_anthropic_key', keys.anthropic);
     localStorage.setItem('fin_eleven_key', keys.eleven);
+    localStorage.setItem('fin_deepgram_key', keys.deepgram);
   }catch(e){ log('Could not save keys to local storage (private browsing?).', 'warn'); }
   log('Keys saved.', 'ok');
   if(keys.eleven) listVoices();
@@ -376,16 +382,18 @@ els.send.onclick = ()=>{ primeAudio(); handleSend(); };
 els.input.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ primeAudio(); handleSend(); } });
 
 // ---------- Speech-to-text ----------
-// Primary: ElevenLabs Scribe — record audio while the mic is held, transcribe
-// on release. Falls back to the browser's built-in recognition only if no
-// ElevenLabs key is set (or mic/recording isn't available), since Scribe
-// benchmarks well ahead of the built-in engine on accuracy.
+// Primary: Deepgram — record audio while the mic is held, transcribe on
+// release. Falls back to the browser's built-in recognition only if no
+// Deepgram key is set (or mic/recording isn't available). Deepgram is built
+// around short commands and streaming rather than long-form transcription,
+// which tends to make it far less prone to the repeated-word hallucination
+// that decoder-based models (like Whisper-family engines) show on short clips.
 let recognition = null;
 let listening = false;     // true while the user is physically holding the mic button
 let engineActive = false;  // true while a fallback recognition session is actually running
 let heldText = '';         // accumulated fallback transcript across restarted sessions
 let hardStopTimer = null;
-let usingScribe = false;   // which engine this hold is using
+let usingDeepgram = false; // which engine this hold is using
 
 let mediaStream = null;
 let mediaRecorder = null;
@@ -405,27 +413,28 @@ function stopMediaStream(){
   if(mediaStream){ mediaStream.getTracks().forEach(t=>t.stop()); mediaStream = null; }
 }
 
-async function transcribeWithScribe(blob){
-  const form = new FormData();
-  form.append('file', blob, 'speech.webm');
-  form.append('model_id', 'scribe_v2');
-  const res = await fetchWithTimeout('https://api.elevenlabs.io/v1/speech-to-text', {
+async function transcribeWithDeepgram(blob){
+  const res = await fetchWithTimeout('https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&punctuate=true', {
     method: 'POST',
-    headers: { 'xi-api-key': keys.eleven },
-    body: form
+    headers: {
+      'Authorization': `Token ${keys.deepgram}`,
+      'Content-Type': blob.type || 'audio/webm'
+    },
+    body: blob
   }, 20000);
   if(!res.ok){
     const errBody = await res.text().catch(()=>'');
-    throw new Error(`Scribe error ${res.status}: ${errBody.slice(0,200)}`);
+    throw new Error(`Deepgram error ${res.status}: ${errBody.slice(0,200)}`);
   }
   const data = await res.json();
-  return (data.text || '').trim();
+  const transcript = data?.results?.channels?.[0]?.alternatives?.[0]?.transcript || '';
+  return transcript.trim();
 }
 
 // Reused across every hold instead of re-requesting getUserMedia each time —
 // re-initializing the mic hardware on every press produced a brief cold-start
-// click at the very start of the audio, which Scribe was hallucinating into
-// a repeated first word. Keeping one live stream open avoids that entirely.
+// click at the very start of the audio, which was tripping up transcription
+// into a repeated first word. Keeping one live stream open avoids that entirely.
 function ensureMediaStream(){
   const hasLiveAudio = mediaStream && mediaStream.active && mediaStream.getAudioTracks().some(t => t.readyState === 'live');
   if(hasLiveAudio) return Promise.resolve(mediaStream);
@@ -435,7 +444,7 @@ function ensureMediaStream(){
   });
 }
 
-function startScribeRecording(){
+function startCloudRecording(){
   return ensureMediaStream().then((stream)=>{
     const mimeType = (window.MediaRecorder && MediaRecorder.isTypeSupported('audio/webm')) ? 'audio/webm' : '';
     mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
@@ -444,7 +453,7 @@ function startScribeRecording(){
     mediaRecorder.start();
   });
 }
-function stopScribeRecording(){
+function stopCloudRecording(){
   return new Promise((resolve)=>{
     if(!mediaRecorder || mediaRecorder.state === 'inactive'){ resolve(null); return; }
     mediaRecorder.onstop = ()=>{
@@ -508,19 +517,19 @@ async function startListening(){
   clearMicTimers();
   hardStopTimer = setTimeout(()=>{ if(listening) endListening(); }, MAX_LISTEN_MS);
 
-  const canScribe = !!keys.eleven && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) && typeof MediaRecorder !== 'undefined';
-  usingScribe = canScribe;
+  const canUseDeepgram = !!keys.deepgram && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) && typeof MediaRecorder !== 'undefined';
+  usingDeepgram = canUseDeepgram;
 
-  if(usingScribe){
+  if(usingDeepgram){
     setCaption('Listening…', true);
     try{
-      await startScribeRecording();
+      await startCloudRecording();
     }catch(err){
       log(`Mic error: ${err.message || err.name}`, 'warn');
       if(err.name === 'NotAllowedError'){
         setCaption('Mic access is blocked. Check your browser\'s site permissions.', false);
       }
-      usingScribe = false;
+      usingDeepgram = false;
       stopListeningUI();
     }
   } else if(recognition){
@@ -529,25 +538,25 @@ async function startListening(){
       try{ recognition.start(); engineActive = true; }catch(e){ stopListeningUI(); }
     }
   } else {
-    log('No speech-to-text available — add an ElevenLabs key, or use a browser that supports voice input.', 'warn');
+    log('No speech-to-text available — add a Deepgram key, or use a browser that supports voice input.', 'warn');
     stopListeningUI();
   }
 }
 
 async function endListening(){
   if(!listening) return;
-  const wasScribe = usingScribe;
+  const wasDeepgram = usingDeepgram;
   stopListeningUI();
 
-  if(wasScribe){
+  if(wasDeepgram){
     setCaption('Transcribing…', true);
     els.micBtn.disabled = true;
     try{
-      const blob = await stopScribeRecording();
+      const blob = await stopCloudRecording();
       // deliberately not stopping mediaStream here — it stays live and warm
       // for the next hold, which is what avoids the cold-start click
       if(blob && blob.size > 500){
-        const text = await transcribeWithScribe(blob);
+        const text = await transcribeWithDeepgram(blob);
         if(text){
           els.input.value = text;
           handleSend();
@@ -559,7 +568,7 @@ async function endListening(){
       }
     }catch(err){
       log(`Transcription failed: ${err.message}`, 'warn');
-      setCaption('Transcription failed — check your ElevenLabs key or connection.', false);
+      setCaption('Transcription failed — check your Deepgram key or connection.', false);
     }finally{
       els.micBtn.disabled = false;
     }
