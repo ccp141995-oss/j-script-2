@@ -20,6 +20,12 @@ const MODELS = {
     ['eleven_v4_turbo', 'v4 Turbo (expressive, fast)'],
     ['eleven_v4', 'v4 (highest quality)'],
     ['eleven_flash_v2_5', 'Flash v2.5 (fast, cheapest)']
+  ]},
+  // How much the voice may vary. The number is ElevenLabs' "stability": lower is livelier.
+  delivery: { select: 'voiceDelivery', saveAs: 'jarvis_delivery', options: [
+    ['0.4', 'Natural (default)'],
+    ['0.25', 'Expressive (livelier, less predictable)'],
+    ['0.6', 'Steady (calm, even)']
   ]}
 };
 const model = {};   // the model IDs in use: model.claude, model.speech, model.voice
@@ -224,7 +230,7 @@ function showLock(mode, askFinger){
 }
 function lockNow(askFinger){
   if(!vaultKey) return;
-  keys.anthropic = keys.eleven = keys.baseInstructions = ''; memories = []; notices = [];
+  keys.anthropic = keys.eleven = keys.baseInstructions = ''; memories = []; notices = []; heard = []; renderHeard();
   vaultKey = vaultSalt = null; state.locked = true;
   fillSettings(); els.input.value = '';
   setCaption('Locked.', true);
@@ -348,7 +354,7 @@ for(const [name, m] of Object.entries(MODELS)){
   select.onchange = ()=>{
     model[name] = select.value;
     try{ localStorage.setItem(m.saveAs, select.value); }catch(e){}
-    log(`Model changed to ${select.value}.`, 'ok');
+    log(name === 'delivery' ? `Delivery changed to ${select.selectedOptions[0].text}.` : `Model changed to ${select.value}.`, 'ok');
   };
 }
 
@@ -374,7 +380,8 @@ els.textVisToggle.onclick = ()=>{
 
 // ---------- Claude API ----------
 const SYSTEM = `You are JARVIS, the user's personal assistant, with a particular strength in finance and markets. Everything you write is spoken aloud in a live conversation.
-How you talk: like a quick, loyal, unflappable aide with a dry, understated sense of humour. Use contractions and short, plain sentences. Vary how you begin; never fall into a stock opening. Call the user Sir now and then, not every time. Usually two or three sentences is plenty; go longer only when asked. Ask a question back only when you truly want to know.
+How you talk: like a quick, loyal, unflappable aide with a dry, understated sense of humour. Use contractions and plain words. Vary how you begin; never fall into a stock opening.
+Write for the ear, so it flows when spoken: mix short sentences with longer ones, join related thoughts with words like "and", "so", "though" or "which" instead of a string of clipped statements, and use commas where a speaker would take a breath. Say figures the way a person would, rounded unless the exact number matters: "about two and a half percent", "just over four thousand dollars". Call the user Sir now and then, not every time. Usually two or three sentences is plenty; go longer only when asked. Ask a question back only when you truly want to know.
 Humour is a light touch: at most one dry aside per reply, about anything, market losses and bad news included. Skip it if the user sounds genuinely upset or in a hurry. Never bend a fact for a joke.
 Always write complete sentences. No markdown, lists, tables, code or links. Explain markets and concepts but do not give personalized investment recommendations, and mention you are not a financial advisor only when it matters.`;
 
@@ -871,6 +878,25 @@ async function transcribe(blob){
   return ((await res.json()).text || '').trim();
 }
 
+// What the speech service returned for each recording. Kept in memory only and wiped when JARVIS locks.
+let heard = [];
+function noteHeard(text, seconds, problem){
+  heard.unshift({ time: new Date().toTimeString().slice(0,8), text, problem, info: `${seconds.toFixed(1)}s recording, ${model.speech}` });
+  heard.length = Math.min(heard.length, 30);
+  renderHeard();
+}
+function renderHeard(){
+  const box = document.getElementById('heardLog');
+  box.replaceChildren(...heard.map(h=>{
+    const row = document.createElement('div'), info = document.createElement('small');
+    info.textContent = `${h.time}  ${h.info}`;
+    row.append(info, h.text || h.problem);
+    if(!h.text) row.className = 'warn';
+    return row;
+  }));
+  if(!heard.length) box.textContent = 'Nothing yet. Hold the mic and speak.';
+}
+
 async function startListening(){
   if(listening || state.locked) return;
   if(!keys.eleven){ setCaption('Add your ElevenLabs key in Settings to use the mic.', false); return; }
@@ -922,18 +948,22 @@ async function endListening(){
   // and doing that mid-sentence can cut off the sound.
   if(!listening) micOff();
   if(id !== holdId) return;
-  if(Date.now() - heldSince < 400){ setCaption('Hold the mic while you speak, then release.', true); return; }
+  const heldFor = (Date.now() - heldSince) / 1000;
+  if(heldFor < 0.4){ setCaption('Hold the mic while you speak, then release.', true); return; }
   setCaption('Transcribing…', true);
   els.micBtn.disabled = true;
   try{
     const sentAt = performance.now();
     const text = await transcribe(blob);
     log(`Speech understood in ${((performance.now() - sentAt) / 1000).toFixed(1)}s.`);
-    if(id !== holdId || state.locked) return;
+    if(state.locked) return;
+    noteHeard(text, heldFor, '(no words found)');
+    if(id !== holdId) return;
     if(text){ els.input.value = text; handleSend(); }
     else setCaption("Didn't catch that. Try again.", true);
   }catch(err){
     log(`Transcription failed: ${err.message}`, 'warn');
+    if(!state.locked) noteHeard('', heldFor, '(transcription failed, see Telemetry)');
     if(id === holdId) setCaption(err.status === 401 || err.status === 403
       ? 'ElevenLabs refused the key. Check that it is correct and has Speech to Text access.'
       : err.status ? 'ElevenLabs could not transcribe that. If you changed the speech model, try the other one in Settings.'
@@ -1378,16 +1408,18 @@ function fetchWithTimeout(url, options, ms){
 
 // ---------- Voice output: ElevenLabs only, streamed sentence by sentence ----------
 const FIRST_CLIP_MIN = 20;      // keep the first clip short so speech starts early
-const NEXT_CLIP_MIN = 90;       // later clips are longer, which sounds more natural
+const NEXT_CLIP_MIN = 90;       // the second clip is longer...
+const LATER_CLIP_MIN = 180;     // ...and the rest longer still: more text at once means better phrasing
 const CLIP_MAX = 400;           // split very long sentences here
 const SPEECH_LIMIT = 5000;      // characters spoken per reply, to cap ElevenLabs cost
-const CLIP_GAP = 0.12;          // seconds of breathing room between clips
+const CONTEXT = 300;            // characters of earlier speech sent along, so the tone carries on
+const CONTEXT_V4 = 100;         // the v4 voices accept less
 const CLIPS_AT_ONCE = 2;        // within the limit of every ElevenLabs plan
 const ABBREVIATION = /(?:^|[\s("'])(?:[A-Za-z]|[A-Z](?:\.[A-Z])+|mr|mrs|ms|dr|prof|inc|corp|co|ltd|vs|etc|approx|est|no|st|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec|e\.g|i\.e)\.$/i;
 
 // Returns the end index of the first good place to split, or 0 if it should wait for more text.
 function clipEnd(text, min){
-  const re = /[.!?…:]["')\]”’]*\s+|\n+/g;
+  const re = /[.!?…]["')\]”’]*\s+|\n+/g;
   let m;
   while((m = re.exec(text))){
     const end = m.index + m[0].length;
@@ -1401,6 +1433,23 @@ function clipEnd(text, min){
   return space > min ? space + 2 : (text.lastIndexOf(' ', CLIP_MAX) + 1 || CLIP_MAX);
 }
 
+// The pause after a clip, in seconds, by how it ends.
+function pauseAfter(clip){
+  const end = clip.replace(/["')\]”’\s]+$/, '').slice(-1);
+  return end === '…' || clip.endsWith('...') ? 0.4 : end === '?' ? 0.3 : end === '.' || end === '!' ? 0.25 : 0.08;
+}
+// Every clip comes back with its own uneven silence at both ends. Find where the speech really starts and stops.
+function speechSpan(buffer){
+  const d = buffer.getChannelData(0), rate = buffer.sampleRate, quiet = 0.004;
+  let a = 0, b = d.length - 1;
+  while(a < d.length && Math.abs(d[a]) < quiet) a++;
+  if(a === d.length) return { from: 0, length: buffer.duration };
+  while(b > a && Math.abs(d[b]) < quiet) b--;
+  const from = Math.max(0, a / rate - 0.03);
+  return { from, length: Math.min(buffer.duration, b / rate + 0.08) - from };
+}
+const noContext = new Set();   // voice models that turned out not to accept earlier text
+
 let voiceNow = null;
 function stopSpeaking(){ if(voiceNow) voiceNow.stop(); }
 
@@ -1413,6 +1462,7 @@ function startVoice(onFirstSound){
   const ready = new Map(), playing = new Set(), marks = new Map();
   const cues = model.voice.startsWith('eleven_v4');   // only these voices understand [laughs] and the like
   let pending = '', waiting = [], cut = 0, loading = 0, nextToPlay = 0, playAt = 0;
+  let said = '', gap = 0;
   let spoken = 0, played = 0, ended = false, stopped = false, failed = false, settle;
   const finished = new Promise(resolve=>{ settle = resolve; });
 
@@ -1440,7 +1490,7 @@ function startVoice(onFirstSound){
   function cutClips(all){
     if(stopped || failed) return;
     while(pending){
-      const end = clipEnd(pending, cut ? NEXT_CLIP_MIN : FIRST_CLIP_MIN) || (all ? pending.length : 0);
+      const end = clipEnd(pending, [FIRST_CLIP_MIN, NEXT_CLIP_MIN][cut] || LATER_CLIP_MIN) || (all ? pending.length : 0);
       if(!end) break;
       let clip = pending.slice(0, end).replace(/[*_#`]/g, '').trim();
       if(!cues) clip = clip.replace(CUE, '');
@@ -1448,15 +1498,16 @@ function startVoice(onFirstSound){
       if(!/[\p{L}\p{N}]/u.test(clip.replace(CUE, ''))) continue;
       if(spoken + clip.length > SPEECH_LIMIT){ if(spoken <= SPEECH_LIMIT) log('Long reply: the rest is shown but not spoken.', 'warn'); spoken = SPEECH_LIMIT + 1; pending = ''; break; }
       spoken += clip.length;
-      waiting.push([cut++, clip]);
+      waiting.push([cut++, clip, said]);
+      said = `${said} ${clip}`.slice(-CONTEXT);
     }
     load();
   }
   function load(){
     while(!stopped && !failed && loading < CLIPS_AT_ONCE && waiting.length){
-      const [n, clip] = waiting.shift();
+      const [n, clip, before] = waiting.shift();
       loading++;
-      fetchClip(clip).then(audio=>{ if(!stopped && !failed){ ready.set(n, audio); play(); } })
+      fetchClip(clip, before, waiting[0] && waiting[0][1]).then(audio=>{ if(!stopped && !failed){ ready.set(n, { audio, pause: pauseAfter(clip) }); play(); } })
         .catch(err=>{
           if(stopped || failed) return;
           failed = true; waiting = []; pending = ''; ready.clear();
@@ -1465,28 +1516,42 @@ function startVoice(onFirstSound){
         .finally(()=>{ loading--; load(); checkDone(); });
     }
   }
-  async function fetchClip(clip){
-    const res = await fetchWithTimeout(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
+  async function fetchClip(clip, before, after){
+    const v4 = model.voice.startsWith('eleven_v4');
+    const send = context => fetchWithTimeout(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'xi-api-key': keys.eleven, 'Accept': 'audio/mpeg' },
-      body: JSON.stringify({ text: clip, model_id: model.voice, voice_settings: { stability: 0.5, similarity_boost: 0.75 } }),
+      body: JSON.stringify({ text: clip, model_id: model.voice, voice_settings: { stability: Number(model.delivery), similarity_boost: 0.75 }, ...context }),
       signal: abort.signal
     }, 20000);
+    // The neighbouring words are not spoken; they tell the voice what tone it is in the middle of.
+    const context = {}, using = model.voice;
+    if(!noContext.has(using)){
+      if(before) context.previous_text = v4 ? before.slice(-CONTEXT_V4).replace(/^\S*\s/, '') : before;
+      if(after && !v4) context.next_text = after.slice(0, CONTEXT);
+    }
+    let res = await send(context);
+    if((res.status === 400 || res.status === 422) && Object.keys(context).length){
+      res = await send({});
+      if(res.ok && !noContext.has(using)){ noContext.add(using); log(`${using} does not accept earlier text, so clips are voiced separately.`); }
+    }
     if(!res.ok) throw new Error(`ElevenLabs error ${res.status}: ${(await res.text().catch(()=>'')).slice(0,200)}`);
     return audioCtx.decodeAudioData(await res.arrayBuffer());
   }
   function play(){   // queue clips back to back, always in order
     while(ready.has(nextToPlay)){
       const src = audioCtx.createBufferSource();
-      src.buffer = ready.get(nextToPlay);
+      const { audio, pause } = ready.get(nextToPlay), span = speechSpan(audio);
+      src.buffer = audio;
       ready.delete(nextToPlay);
       const mark = marks.get(nextToPlay++);
       visualOn();
       src.connect(analyser);
-      playAt = Math.max(playAt + CLIP_GAP, audioCtx.currentTime + 0.02);
-      src.start(playAt);
+      playAt = Math.max(playAt + gap, audioCtx.currentTime + 0.02);
+      src.start(playAt, span.from, span.length);
+      gap = pause;
       if(mark) setTimeout(()=>{ if(!stopped) mark(); }, Math.max(0, (playAt - audioCtx.currentTime) * 1000));
-      playAt += src.buffer.duration;
+      playAt += span.length;
       playing.add(src);
       src.onended = ()=>{ playing.delete(src); src.disconnect(); checkDone(); };
       if(!played++) onFirstSound();
@@ -1536,12 +1601,24 @@ async function listVoices(){
   }
 }
 document.getElementById('listVoicesBtn').onclick = listVoices;
+document.getElementById('testVoiceBtn').onclick = async ()=>{
+  if(state.busy || listening) return;
+  hushSearches();
+  const msg = document.getElementById('testVoiceMsg');
+  msg.textContent = 'Loading…';
+  const voice = startVoice(()=>{ msg.textContent = 'Playing.'; });
+  if(!voice){ msg.textContent = 'Add your ElevenLabs key first.'; return; }
+  voice.add("Good evening, Sir. Markets had a rather lively day, though nothing worth losing sleep over. Oil crept up about two percent, which should please somebody, and gold did what gold usually does: very little, with great dignity. Shall I dig into any of that, or would you rather I left it until morning?");
+  const problem = await voice.finish();
+  msg.textContent = problem ? 'That voice failed. The reason is in Telemetry.' : '';
+};
 document.getElementById('voiceSelect').addEventListener('change', (e)=>{
   keys.voiceId = e.target.value;
   try{ localStorage.setItem('fin_voice_id', keys.voiceId); }catch(err){}
 });
 // ---------- init ----------
 renderChips();
+renderHeard();
 log('JARVIS console initialized.');
 log(`Models: ${model.claude}, ${model.speech}, ${model.voice}`);
 log('Voice: ElevenLabs, in and out.');

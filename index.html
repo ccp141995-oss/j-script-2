@@ -167,6 +167,9 @@
   @media (min-height:700px){
     .sphere-shell{width:min(70vw, 54vh, 420px);}
   }
+  #heardLog{ font-size:13px; line-height:1.5; max-height:260px; color:var(--text); }
+  #heardLog div{ margin-bottom:8px; overflow-wrap:anywhere; }
+  #heardLog small{ display:block; opacity:.6; }
 </style>
 </head>
 <body>
@@ -236,6 +239,10 @@
       <option value="21m00Tcm4TlvDq8ikWAM">Rachel (default)</option>
     </select>
     <button class="action" id="listVoicesBtn">🔍 REFRESH MY VOICES</button>
+    <label class="pick" for="voiceDelivery">Delivery</label>
+    <select class="pick-select" id="voiceDelivery"></select>
+    <button class="action" id="testVoiceBtn">▶ TEST VOICE</button>
+    <p class="note" id="testVoiceMsg" aria-live="polite"></p>
 
     <h3>MODELS</h3>
     <label class="pick" for="claudeModel">Claude answers</label>
@@ -250,6 +257,9 @@
 
     <h3>DATA</h3>
     <div class="toggle-row"><span>LIVE WEB LOOKUP (finance)</span><div class="switch on" id="webToggle"></div></div>
+
+    <h3>WHAT JARVIS HEARD</h3>
+    <div class="log" id="heardLog"></div>
 
     <h3>TELEMETRY</h3>
     <div class="log" id="log"></div>
