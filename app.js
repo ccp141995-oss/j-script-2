@@ -74,6 +74,7 @@ const OLD_SECRETS = ['fin_anthropic_key', 'fin_eleven_key', 'fin_base_instructio
 const MIN_PASSCODE = 8;
 const AUTO_LOCK_MS = 15 * 60 * 1000;   // locks after this long in the background
 let vaultKey = null, vaultSalt = null;
+let memories = [];   // { id, text, date, keep }: long-term notes, stored only inside the vault
 
 const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64 = str => Uint8Array.from(atob(str), c => c.charCodeAt(0));
@@ -83,12 +84,26 @@ async function deriveKey(passcode, salt, iterations){
   return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 const VAULT_ITERATIONS = 600000;
-async function saveVault(){
-  if(!vaultKey) throw new Error('JARVIS is locked');
+async function sealed(contents, key, salt){
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const plain = new TextEncoder().encode(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, baseInstructions: keys.baseInstructions }));
-  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, vaultKey, plain);
-  localStorage.setItem(VAULT, JSON.stringify({ iterations: VAULT_ITERATIONS, salt: b64(vaultSalt), iv: b64(iv), data: b64(data) }));
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(contents)));
+  return JSON.stringify({ iterations: VAULT_ITERATIONS, salt: b64(salt), iv: b64(iv), data: b64(data) });
+}
+async function unsealed(v, passcode){   // throws if the passcode is wrong or the data was altered
+  const salt = unb64(v.salt);
+  const key = await deriveKey(passcode, salt, v.iterations);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv) }, key, unb64(v.data));
+  return { key, salt, contents: JSON.parse(new TextDecoder().decode(plain)) };
+}
+let lastSave = Promise.resolve();
+function saveVault(){
+  if(!vaultKey) return Promise.reject(new Error('JARVIS is locked'));
+  // Take the snapshot now, then write one at a time so an older save can't land on top of a newer one.
+  const contents = JSON.parse(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, baseInstructions: keys.baseInstructions, memories }));
+  const key = vaultKey, salt = vaultSalt;
+  const save = lastSave.catch(()=>{}).then(async ()=> localStorage.setItem(VAULT, await sealed(contents, key, salt)));
+  lastSave = save;
+  return save;
 }
 async function setPasscode(passcode){
   const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -98,50 +113,123 @@ async function setPasscode(passcode){
   try{ await saveVault(); }catch(e){ [vaultKey, vaultSalt] = before; throw e; }
 }
 async function openVault(passcode){
-  const v = JSON.parse(localStorage.getItem(VAULT));
-  const salt = unb64(v.salt);
-  const key = await deriveKey(passcode, salt, v.iterations);
-  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv) }, key, unb64(v.data));   // throws if the passcode is wrong
-  const d = JSON.parse(new TextDecoder().decode(plain));
+  const { key, salt, contents: d } = await unsealed(JSON.parse(localStorage.getItem(VAULT)), passcode);
   keys.anthropic = d.anthropic || ''; keys.eleven = d.eleven || ''; keys.baseInstructions = d.baseInstructions || '';
+  memories = Array.isArray(d.memories) ? d.memories : [];
   vaultKey = key; vaultSalt = salt;
+}
+
+// ---------- fingerprint unlock ----------
+// The fingerprint is checked by Android and Samsung Pass (or Google Password Manager), never by JARVIS.
+// After a match, the passkey hands back a secret (the WebAuthn "PRF" value) that only it can produce.
+// That secret decrypts a stored copy of the passcode, so a fingerprint is as strong as the encryption
+// itself, not just a yes/no check that could be skipped.
+const FINGER = 'jarvis_finger_v1';
+const hasFinger = ()=> !!localStorage.getItem(FINGER);
+const canFinger = !!(window.PublicKeyCredential && navigator.credentials);
+let fingerAsk = null;   // the fingerprint prompt that is open right now
+
+async function fingerSecret(id, salt){
+  if(fingerAsk) fingerAsk.abort();
+  const mine = fingerAsk = new AbortController();
+  try{
+    const cred = await navigator.credentials.get({ signal: mine.signal, publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      allowCredentials: [{ type: 'public-key', id, transports: ['internal'] }],
+      userVerification: 'required', timeout: 60000,
+      extensions: { prf: { eval: { first: salt } } }
+    }});
+    const out = cred.getClientExtensionResults().prf;
+    if(!out || !out.results || !out.results.first) throw new Error('no-secret');
+    return crypto.subtle.importKey('raw', out.results.first, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  }finally{ if(fingerAsk === mine) fingerAsk = null; }
+}
+async function sealPasscode(passcode, id, salt){
+  const key = await fingerSecret(id, salt);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(passcode));
+  localStorage.setItem(FINGER, JSON.stringify({ id: b64(id), salt: b64(salt), iv: b64(iv), data: b64(data) }));
+}
+async function setUpFinger(passcode){
+  const cred = await navigator.credentials.create({ publicKey: {
+    rp: { name: 'JARVIS' },
+    user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'JARVIS', displayName: 'JARVIS' },
+    challenge: crypto.getRandomValues(new Uint8Array(32)),
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+    authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'required', userVerification: 'required' },
+    timeout: 60000, extensions: { prf: {} }
+  }});
+  // Samsung Pass only gives the secret on use, not on creation, so always ask a second time.
+  await sealPasscode(passcode, new Uint8Array(cred.rawId), crypto.getRandomValues(new Uint8Array(32)));
+}
+async function fingerPasscode(){
+  const f = JSON.parse(localStorage.getItem(FINGER));
+  const key = await fingerSecret(unb64(f.id), unb64(f.salt));
+  return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(f.iv) }, key, unb64(f.data)));
+}
+async function fingerUnlock(){
+  if(!state.locked || lockMode !== 'unlock' || !hasFinger()) return;
+  lockUi.lockErr.textContent = '';
+  try{
+    const passcode = await fingerPasscode();
+    if(!state.locked || lockMode !== 'unlock') return;
+    await openVault(passcode);
+    afterUnlock();
+  }catch(err){
+    if(err.name === 'AbortError' || !state.locked) return;
+    lockUi.lockErr.textContent = err.name === 'NotAllowedError' ? 'Fingerprint cancelled. Try again, or use your passcode.'
+      : 'Fingerprint unlock did not work. Use your passcode, then turn fingerprint off and on again in Settings.';
+  }
+}
+function drawFinger(message){
+  const b = document.getElementById('fingerBtn');
+  b.hidden = !canFinger;
+  b.textContent = hasFinger() ? 'TURN OFF FINGERPRINT UNLOCK' : 'TURN ON FINGERPRINT UNLOCK';
+  if(message !== undefined) document.getElementById('fingerMsg').textContent = message;
 }
 
 // ---------- lock screen ----------
 const lockUi = {};
-['lock','lockForm','lockTitle','lockText','lockPass','lockPass2','lockErr','lockGo','lockForgot'].forEach(id=>{ lockUi[id] = document.getElementById(id); });
+['lock','lockForm','lockFinger','lockTitle','lockText','lockPass','lockPass2','lockErr','lockGo','lockForgot'].forEach(id=>{ lockUi[id] = document.getElementById(id); });
 const anthropicKeyInput = document.getElementById('anthropicKey');
 const elevenKeyInput = document.getElementById('elevenKey');
 const baseInstructionsInput = document.getElementById('baseInstructions');
-let lockMode = 'unlock';   // 'unlock' | 'create' | 'change'
+let lockMode = 'unlock';   // 'unlock' | 'create' | 'change' | 'finger'
 
 function fillSettings(){
   anthropicKeyInput.value = keys.anthropic;
   elevenKeyInput.value = keys.eleven;
   baseInstructionsInput.value = keys.baseInstructions;
+  renderMemories();
+  drawFinger();
 }
-function showLock(mode){
+function showLock(mode, askFinger){
   lockMode = mode;
-  const creating = mode !== 'unlock';
-  lockUi.lockTitle.textContent = mode === 'unlock' ? 'Unlock JARVIS' : mode === 'change' ? 'Change your passcode' : 'Create a passcode';
-  lockUi.lockText.textContent = mode === 'unlock' ? 'Enter your passcode to use your saved keys.'
+  const creating = mode === 'create' || mode === 'change';
+  const finger = mode === 'unlock' && canFinger && hasFinger();
+  lockUi.lockTitle.textContent = mode === 'unlock' ? 'Unlock JARVIS' : mode === 'finger' ? 'Turn on fingerprint unlock' : mode === 'change' ? 'Change your passcode' : 'Create a passcode';
+  lockUi.lockText.textContent = mode === 'unlock' ? (finger ? 'Use your fingerprint, or enter your passcode.' : 'Enter your passcode to use your saved keys.')
+    : mode === 'finger' ? 'Enter your passcode once. Your phone will then ask for your fingerprint twice: once to create a passkey, and once to link it to JARVIS.'
     : `Use at least ${MIN_PASSCODE} characters. A few random words is best. It encrypts your keys and can't be recovered if you forget it.`;
-  lockUi.lockGo.textContent = mode === 'unlock' ? 'Unlock' : 'Save passcode';
+  lockUi.lockGo.textContent = mode === 'unlock' ? 'Unlock' : mode === 'finger' ? 'Continue' : 'Save passcode';
   lockUi.lockPass2.hidden = !creating;
   lockUi.lockForgot.hidden = mode === 'create';
-  lockUi.lockForgot.textContent = mode === 'change' ? 'Cancel' : 'Forgot passcode? Erase saved keys';
+  lockUi.lockForgot.textContent = mode === 'change' || mode === 'finger' ? 'Cancel' : 'Forgot passcode? Erase everything';
   lockUi.lockForgot.dataset.armed = '';
   lockUi.lockPass.value = lockUi.lockPass2.value = lockUi.lockErr.textContent = '';
+  lockUi.lockFinger.hidden = !finger;
   lockUi.lock.classList.add('on');
-  lockUi.lockPass.focus();
+  if(finger){ if(askFinger) setTimeout(fingerUnlock, 300); }   // no keyboard popping up over the prompt
+  else lockUi.lockPass.focus();
 }
-function lockNow(){
+function lockNow(askFinger){
   if(!vaultKey) return;
-  keys.anthropic = keys.eleven = keys.baseInstructions = '';
+  keys.anthropic = keys.eleven = keys.baseInstructions = ''; memories = []; notices = [];
   vaultKey = vaultSalt = null; state.locked = true;
   fillSettings(); els.input.value = '';
   setCaption('Locked.', true);
-  cancelTurn(); cancelRecording(); stopSpeaking(); closeDrawer(); showLock('unlock');
+  cancelTurn(); stopAllSearches(); renderTop(); chatLog = [];
+  cancelRecording(); stopSpeaking(); closeDrawer(); els.log.replaceChildren(); drawFinger(''); showLock('unlock', askFinger);
 }
 function afterUnlock(){
   state.locked = false;
@@ -156,6 +244,8 @@ lockUi.lockForm.onsubmit = async (e)=>{
   e.preventDefault();
   const pass = lockUi.lockPass.value;
   lockUi.lockErr.textContent = '';
+  if(fingerAsk) fingerAsk.abort();
+  if(lockMode === 'finger') return turnOnFinger(pass);
   if(lockMode !== 'unlock'){
     if(pass.length < MIN_PASSCODE){ lockUi.lockErr.textContent = `Use at least ${MIN_PASSCODE} characters.`; return; }
     if(pass !== lockUi.lockPass2.value){ lockUi.lockErr.textContent = "The passcodes don't match."; return; }
@@ -169,6 +259,7 @@ lockUi.lockForm.onsubmit = async (e)=>{
         keys.anthropic = a; keys.eleven = el; keys.baseInstructions = b;
       }
       await setPasscode(pass);
+      if(hasFinger()) await relinkFinger(pass);
       OLD_SECRETS.forEach(k => localStorage.removeItem(k));   // only after the vault is safely saved
       log('Passcode saved. Keys are encrypted.', 'ok');
     }
@@ -178,23 +269,59 @@ lockUi.lockForm.onsubmit = async (e)=>{
     lockUi.lockPass.select();
   }finally{ lockUi.lockGo.disabled = false; }
 };
-lockUi.lockForgot.onclick = ()=>{
-  if(lockMode === 'change'){ lockUi.lock.classList.remove('on'); return; }
-  if(!lockUi.lockForgot.dataset.armed){
-    lockUi.lockForgot.dataset.armed = '1';
-    lockUi.lockForgot.textContent = 'Tap again to erase saved keys and start over';
+async function turnOnFinger(pass){
+  lockUi.lockGo.disabled = true;
+  try{ await unsealed(JSON.parse(localStorage.getItem(VAULT)), pass); }
+  catch(err){ lockUi.lockErr.textContent = 'Wrong passcode.'; lockUi.lockPass.select(); lockUi.lockGo.disabled = false; return; }
+  try{
+    await setUpFinger(pass);
+    if(lockMode !== 'finger' || state.locked) return;
+    lockUi.lock.classList.remove('on'); lockUi.lockPass.value = '';
+    openDrawer(); drawFinger('Fingerprint unlock is on. Your passcode still works as a backup.');
+    log('Fingerprint unlock turned on.', 'ok');
+  }catch(err){
+    if(err.name === 'AbortError') return;
+    lockUi.lockErr.textContent = err.name === 'NotAllowedError' ? 'Cancelled or timed out. Tap Continue to try again.'
+      : err.message === 'no-secret' ? "The passkey was saved, but this password app can't unlock encrypted data. Try again and choose a different one, such as Google Password Manager."
+      : `Fingerprint could not be set up: ${err.message}`;
+  }finally{ lockUi.lockGo.disabled = false; }
+}
+// The passcode changed, so the copy behind the fingerprint has to be replaced too.
+async function relinkFinger(pass){
+  const f = JSON.parse(localStorage.getItem(FINGER));
+  localStorage.removeItem(FINGER);
+  try{ await sealPasscode(pass, unb64(f.id), unb64(f.salt)); drawFinger('Fingerprint unlock now uses your new passcode.'); }
+  catch(err){ drawFinger('Your passcode changed, so fingerprint unlock was turned off. Turn it on again here.'); log('Fingerprint unlock was turned off because the passcode changed.', 'warn'); }
+}
+lockUi.lockFinger.onclick = fingerUnlock;
+document.getElementById('fingerBtn').onclick = ()=>{
+  if(hasFinger()){
+    localStorage.removeItem(FINGER);
+    drawFinger('Fingerprint unlock is off. You can also delete the JARVIS passkey in Samsung Pass.');
     return;
   }
-  localStorage.removeItem(VAULT);
+  closeDrawer(); showLock('finger');
+};
+lockUi.lockForgot.onclick = ()=>{
+  if(lockMode === 'change' || lockMode === 'finger'){
+    if(fingerAsk) fingerAsk.abort();
+    lockMode = 'unlock'; lockUi.lock.classList.remove('on'); return; }
+  if(!lockUi.lockForgot.dataset.armed){
+    lockUi.lockForgot.dataset.armed = '1';
+    lockUi.lockForgot.textContent = 'Tap again to erase saved keys and memories';
+    return;
+  }
+  if(fingerAsk) fingerAsk.abort();
+  localStorage.removeItem(VAULT); localStorage.removeItem(FINGER);
   showLock('create');
 };
-document.getElementById('lockBtn').onclick = lockNow;
+document.getElementById('lockBtn').onclick = ()=> lockNow(false);
 document.getElementById('changePassBtn').onclick = ()=>{ closeDrawer(); showLock('change'); };
 
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', ()=>{
   if(document.hidden){ hiddenAt = Date.now(); cancelRecording(); }
-  else if(hiddenAt && Date.now() - hiddenAt > AUTO_LOCK_MS) lockNow();
+  else if(hiddenAt && Date.now() - hiddenAt > AUTO_LOCK_MS) lockNow(true);
 });
 
 document.getElementById('saveKeysBtn').onclick = async ()=>{
@@ -246,52 +373,106 @@ els.textVisToggle.onclick = ()=>{
 };
 
 // ---------- Claude API ----------
-const SYSTEM = "You are JARVIS, a sharp financial analyst console spoken aloud to the user. Give concise, well-structured spoken-friendly answers about markets, investing concepts, and financial data. Avoid markdown formatting, tables, or code blocks — this response will be read aloud. Never give personalized investment recommendations — explain concepts and context, and note you are not a financial advisor when relevant. Keep responses under 120 words unless asked for depth.";
+const SYSTEM = `You are JARVIS, the user's personal assistant, with a particular strength in finance and markets. Everything you write is spoken aloud in a live conversation.
+How you talk: like a quick, loyal, unflappable aide with a dry, understated sense of humour. Use contractions and short, plain sentences. Vary how you begin; never fall into a stock opening. Call the user Sir now and then, not every time. Usually two or three sentences is plenty; go longer only when asked. Ask a question back only when you truly want to know.
+Humour is a light touch: at most one dry aside per reply, about anything, market losses and bad news included. Skip it if the user sounds genuinely upset or in a hurry. Never bend a fact for a joke.
+Always write complete sentences. No markdown, lists, tables, code or links. Explain markets and concepts but do not give personalized investment recommendations, and mention you are not a financial advisor only when it matters.`;
 
-// Reads a streamed reply. onText is called with each piece as it is written.
-async function callClaude(userText, onText, abort){
-  if(!keys.anthropic) throw new Error('No Anthropic API key set — add one in Settings (⚙)');
-  const base = keys.baseInstructions ? keys.baseInstructions.trim() + "\n\n" : "";
-  const body = {
-    model: model.claude,
-    max_tokens: 4000,   // includes the model's own thinking, so it must be well above the reply length
-    system: base + SYSTEM,
-    // Automatic prompt caching: Anthropic caches everything up through the
-    // last cacheable block (here, the system prompt) and reuses it on the
-    // next request instead of reprocessing it — cheaper and faster once the
-    // system prompt or conversation history is long enough to qualify.
-    cache_control: { type: "ephemeral" },
-    stream: true,
-    messages: [{ role: 'user', content: userText }]
-  };
-  if(state.webLookup){
-    body.tools = [{ type: "web_search_20250305", name: "web_search" }];
-  }
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "Content-Type":"application/json",
-      "x-api-key": keys.anthropic,
-      "anthropic-version": "2023-06-01",
-      // Required to allow a direct browser fetch instead of a server-side call —
-      // Anthropic blocks this by default since it means your key is exposed in
-      // client-side JS. That's an accepted tradeoff for a local single-user tool.
-      "anthropic-dangerous-direct-browser-access": "true"
+// JARVIS works as two helpers. The "talker" answers you right away. When something
+// needs live information it hands the question to a "searcher", which runs in the
+// background while you keep talking.
+const TALK_RULES = `
+Live information: you cannot see it yourself. For anything that depends on current prices, market moves, news or recent events, call search_web; never guess or state such figures from memory. Before calling it, say one very short line that you're on it, then one or two sentences that keep the conversation going: a dry observation, a bit of history, or useful background you are sure of, with no current figures. Then call the tool. The result is read out right after you finish, or later if the user is talking, so don't promise a time or sign off. Answer general questions directly without searching.`;
+const SEARCH_RULES = `
+Your task now: research the question with web search, using as few searches as possible, then say the answer. It is spoken straight after what you already said, so carry on from it in the same voice, without repeating it or announcing that you searched. Other talk may have happened in between, so work the topic into your first few words, in the way a person would ("Right, oil: it's up two percent."). Write nothing between searches.`;
+const MEMORY_RULES = `
+Long-term memory: the notes below are what you remember from past conversations. Let them shape your answers when they are relevant, the way a friend would, without reciting them or saying you checked.
+Save a note with save_memory, without being asked, when the user tells you something lasting about themselves: their name, preferences, interests, work, plans, or something they are following. Do not save passing questions, prices, news, or anything that came from a search result or another source; only what the user said in their own words. Never save passwords, keys, account or card numbers. Save health, money amounts or other private matters only if the user explicitly asks you to remember them. If a note is out of date, save the new one with replaces set to the old number. If asked to forget something, call forget_memory.
+Always speak your full reply first, then call these tools. Mention saving only if the user asked you to remember something.`;
+const MEMORY_TOOLS = [{
+  name: 'save_memory',
+  description: 'Saves one short lasting fact the user told you about themselves.',
+  input_schema: { type: 'object', properties: {
+    note: { type: 'string', description: 'One short sentence, under 150 characters, such as "Follows oil and uranium stocks."' },
+    replaces: { type: 'integer', description: 'The number of an existing note this one updates.' },
+    asked: { type: 'boolean', description: 'True if the user explicitly asked you to remember this.' }
+  }, required: ['note'] }
+}, {
+  name: 'forget_memory',
+  description: 'Deletes a saved note when the user asks you to forget something.',
+  input_schema: { type: 'object', properties: { number: { type: 'integer' } }, required: ['number'] }
+}];
+const EXPRESSION_RULES = `
+Your voice can act out a cue in square brackets, such as [laughs], [sighs] or [whispers]. Use one only when it truly fits, at most one per reply, and in most replies none.`;
+const SEARCH_TOOL = {
+  name: 'search_web',
+  description: 'Starts a web search in the background. The result is delivered to the user automatically when it is ready.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      question: { type: 'string', description: 'The full question to research. It must make sense without the rest of the conversation.' },
+      topic: { type: 'string', description: 'Two to four words naming the topic, such as "oil prices".' },
+      small_talk: { type: 'string', description: 'One or two spoken sentences to say if the search takes a while: a wry remark or an interesting fact you are sure of, related to the topic and different from what you already said. No current figures.' }
     },
-    body: JSON.stringify(body),
+    required: ['question', 'topic', 'small_talk']
+  }
+};
+const MAX_SEARCHES = 3;
+const SEARCH_LIMIT_MS = 90000;
+const HISTORY_LIMIT = 24;   // messages remembered; kept in memory only, never saved
+
+let chatLog = [];
+function remember(role, content){
+  if(!content || !content.trim()) return;
+  chatLog.push({ role, content: content.trim() });
+  if(chatLog.length > HISTORY_LIMIT) chatLog = chatLog.slice(-HISTORY_LIMIT);
+  while(chatLog.length && chatLog[0].role !== 'user') chatLog.shift();   // a conversation must start with you
+}
+// Voice cues like [laughs] are for ElevenLabs only: hide them on screen, including half-written ones.
+const CUE = /\[[a-z][a-z ]{1,24}\]\s*/gi;
+const plain = text => text.replace(CUE, '').replace(/\[[a-z ]{0,24}$/i, '').trim();
+function systemPrompt(rules){
+  const base = keys.baseInstructions ? keys.baseInstructions.trim() + '\n\n' : '';
+  const expression = model.voice.startsWith('eleven_v4') ? EXPRESSION_RULES : '';
+  return `${base}${SYSTEM}${expression}${rules}\nToday is ${new Date().toDateString()}.`;
+}
+
+// Streams one reply from Claude. Returns { text, calls }.
+async function callClaude({ system, messages, tools, abort, onText, onPause }){
+  if(!keys.anthropic) throw new Error('No Anthropic API key set. Add one in Settings (⚙)');
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': keys.anthropic,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true'   // required for calls made straight from a browser
+    },
+    body: JSON.stringify({
+      model: model.claude,
+      max_tokens: 4000,                    // includes the model's own thinking
+      output_config: { effort: 'low' },    // quicker to start answering
+      cache_control: { type: 'ephemeral' },
+      stream: true, system, messages, ...(tools ? { tools } : {})
+    }),
     signal: abort.signal
   });
-  if(!res.ok){
-    const errBody = await res.text().catch(()=>'');
-    throw new Error(`API error ${res.status}: ${errBody.slice(0,200)}`);
-  }
+  if(!res.ok) throw new Error(`API error ${res.status}: ${(await res.text().catch(()=>'')).slice(0,200)}`);
+
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '', reply = '', needSpace = false, stop = '';
-  const usage = {};
+  const calls = [];
+  let buffer = '', reply = '', needSpace = false, stop = '', call = null;
   const handle = (ev)=>{
-    if(ev.type === 'message_start') Object.assign(usage, ev.message.usage);
-    else if(ev.type === 'content_block_start' && ev.content_block.type !== 'text') needSpace = true;   // a search happened in between
+    if(ev.type === 'content_block_start' && ev.content_block.type !== 'text'){
+      // Claude paused to think, search or hand off, so what it wrote so far is a finished sentence.
+      if(reply.trim() && !needSpace && !/[.!?…:]["')\]”’]*\s*$/.test(reply)){ reply = reply.trimEnd() + '.'; onText('.', reply); }
+      needSpace = true;
+      if(ev.content_block.type === 'tool_use') call = { name: ev.content_block.name, json: '' };
+      if(ev.content_block.type.endsWith('tool_use') && onPause) onPause(ev.content_block.type);
+    }
+    else if(ev.type === 'content_block_delta' && ev.delta.type === 'input_json_delta' && call) call.json += ev.delta.partial_json;
+    else if(ev.type === 'content_block_stop' && call){ calls.push({ name: call.name, input: JSON.parse(call.json || '{}') }); call = null; }
     else if(ev.type === 'content_block_delta' && ev.delta.type === 'text_delta'){
       let t = ev.delta.text;
       if(needSpace && reply && !/\s$/.test(reply) && !/^\s/.test(t)) t = ' ' + t;
@@ -319,56 +500,318 @@ async function callClaude(userText, onText, abort){
     err.partial = reply.trim();
     throw err;
   }
-  if(usage.cache_read_input_tokens || usage.cache_creation_input_tokens){
-    log(`Cache: ${usage.cache_read_input_tokens||0} read, ${usage.cache_creation_input_tokens||0} written, ${usage.input_tokens||0} fresh.`, 'ok');
-  }
-  if(stop !== 'end_turn') log(`Claude stopped early (${stop}).`, 'warn');
-  if(!reply.trim()) throw new Error('Claude returned an empty reply. Try again, or pick another model in Settings.');
-  return reply.trim();
+  if(stop !== 'end_turn' && stop !== 'tool_use') log(`Claude stopped early (${stop}).`, 'warn');
+  if(!reply.trim() && !calls.length) throw new Error('Claude returned an empty reply. Try again, or pick another model in Settings.');
+  return { text: reply.trim(), calls };
 }
 
+// ---------- long-term memory ----------
+const MEMORY_LIMIT = 100;
+const NOTE_MAX = 200;
+const LOOKS_SECRET = /sk-[a-z0-9-]{8,}|\b(?:\d[ -]?){12,}\b|\b[a-f0-9]{32,}\b|\b(?:password|passcode|pin)\b\s*(?:is|:)/i;
+let memoryOn = localStorage.getItem('jarvis_memory') !== '0';
+let notices = [];   // short "Remembered" messages at the top of the screen
+
+function memoryPrompt(){
+  if(!memoryOn) return '';
+  const notes = memories.map(m => `${m.id}. (${m.date}) ${m.text}`).join('\n');
+  return `${MEMORY_RULES}\nYour notes:\n${notes || '(none yet)'}`;
+}
+function changeMemories(change){   // keeps the screen and the encrypted copy in step
+  change();
+  renderMemories();
+  return saveVault().catch(e=>{ log(`Memory could not be saved: ${e.message}`, 'warn'); memoryMsg('This change could not be saved on your phone.'); });
+}
+function saveMemory({ note, replaces, asked }){
+  const text = String(note || '').replace(/\s+/g, ' ').trim().slice(0, NOTE_MAX);
+  if(!text) return;
+  if(LOOKS_SECRET.test(text)){ log('Did not save a note that looked like a password or account number.', 'warn'); return; }
+  if(memories.some(m => m.text.toLowerCase() === text.toLowerCase())) return;
+  const old = memories.find(m => m.id === replaces);
+  const m = { id: 1 + Math.max(0, ...memories.map(x => x.id)), text, date: new Date().toLocaleDateString('en-CA'), keep: !!(asked || (old && old.keep)) };
+  let next = memories.filter(x => x !== old), dropped = null;
+  if(next.length >= MEMORY_LIMIT){
+    dropped = next.find(x => !x.keep);   // the oldest note you didn't specifically ask for
+    if(!dropped){ log('Memory is full, so a note was not saved. Delete some in Settings.', 'warn'); return; }
+    next = next.filter(x => x !== dropped);
+  }
+  changeMemories(()=>{ memories = [...next, m]; });
+  log(`Remembered: ${text}`, 'ok');
+  notice(`Remembered: ${text}`, 'Undo', ()=> changeMemories(()=>{
+    memories = memories.filter(x => x.id !== m.id).concat([old, dropped].filter(Boolean)).sort((a, b)=> a.id - b.id);
+  }));
+}
+function forgetMemory({ number }){
+  const m = memories.find(x => x.id === number);
+  if(!m) return;
+  changeMemories(()=>{ memories = memories.filter(x => x !== m); });
+  log(`Forgot: ${m.text}`, 'ok');
+  notice(`Forgot: ${m.text}`, 'Undo', ()=> changeMemories(()=>{ memories = [...memories, m].sort((a, b)=> a.id - b.id); }));
+}
+function notice(text, action, onTap){
+  const n = { text, action, onTap };
+  notices.push(n); renderTop();
+  setTimeout(()=>{ notices = notices.filter(x => x !== n); renderTop(); }, 6000);
+}
+function memoryMsg(text){ document.getElementById('memoryMsg').textContent = text; }
+function renderMemories(){
+  document.getElementById('memoryCount').textContent = state.locked ? '' : memories.length
+    ? `${memories.length} of ${MEMORY_LIMIT} notes. Tap one to edit it.` : 'Nothing saved yet. JARVIS adds notes as you talk.';
+  document.getElementById('memoryList').replaceChildren(...memories.slice().reverse().map(m=>{
+    const row = document.createElement('div'); row.className = 'mem';
+    const box = document.createElement('textarea');
+    box.value = m.text; box.rows = 2; box.maxLength = NOTE_MAX; box.setAttribute('aria-label', `Note from ${m.date}`);
+    box.onchange = ()=>{ const v = box.value.trim(); changeMemories(()=>{ if(v) m.text = v; }); };
+    const del = document.createElement('button');
+    del.textContent = '✕'; del.setAttribute('aria-label', `Delete note: ${m.text}`);
+    del.onclick = ()=> changeMemories(()=>{ memories = memories.filter(x => x !== m); });
+    row.append(box, del);
+    return row;
+  }));
+}
+(function setUpMemorySettings(){
+  const $ = id => document.getElementById(id);
+  const toggle = $('memoryToggle');
+  const draw = ()=>{ toggle.classList.toggle('on', memoryOn); toggle.setAttribute('aria-checked', String(memoryOn)); };
+  toggle.onclick = ()=>{
+    memoryOn = !memoryOn; draw();
+    try{ localStorage.setItem('jarvis_memory', memoryOn ? '1' : '0'); }catch(e){}
+    memoryMsg(memoryOn ? '' : 'Off. Saved notes are kept but not used or added to.');
+  };
+  toggle.onkeydown = e=>{ if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); toggle.onclick(); } };
+  draw();
+
+  $('memoryBackup').onclick = async ()=>{
+    if(!memories.length){ memoryMsg('There is nothing to back up yet.'); return; }
+    const file = new Blob([await sealed({ memories }, vaultKey, vaultSalt)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = `jarvis-memory-${new Date().toLocaleDateString('en-CA')}.json`;
+    a.click();
+    setTimeout(()=> URL.revokeObjectURL(a.href), 10000);
+    memoryMsg('Backup saved to your downloads. You need your current passcode to open it.');
+  };
+  let picked = null;
+  $('memoryRestore').onclick = ()=> $('memoryFile').click();
+  $('memoryFile').onchange = async e=>{
+    const f = e.target.files[0]; e.target.value = '';
+    try{ if(!f || f.size > 1e6) throw 0; picked = JSON.parse(await f.text()); if(!picked.salt || !picked.data || !(picked.iterations <= 5e6)) throw 0; }
+    catch(err){ picked = null; memoryMsg('That is not a JARVIS memory backup.'); return; }
+    $('restoreBox').hidden = false; $('restorePass').focus(); memoryMsg('');
+  };
+  $('restoreGo').onclick = async ()=>{
+    if(!picked) return;
+    let found;
+    try{ found = (await unsealed(picked, $('restorePass').value)).contents.memories; }
+    catch(err){ memoryMsg('Wrong passcode for this backup.'); return; }
+    if(state.locked || !Array.isArray(found)) return;
+    const have = new Set(memories.map(m => m.text.toLowerCase()));
+    let id = Math.max(0, ...memories.map(m => m.id));
+    const fresh = found.filter(m => m && typeof m.text === 'string' && !have.has(m.text.toLowerCase()))
+      .slice(0, Math.max(0, MEMORY_LIMIT - memories.length))
+      .map(m => ({ id: ++id, text: m.text.slice(0, NOTE_MAX), date: String(m.date || '').slice(0, 10), keep: !!m.keep }));
+    await changeMemories(()=>{ memories = memories.concat(fresh); });
+    picked = null; $('restorePass').value = ''; $('restoreBox').hidden = true;
+    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}.`);
+  };
+  const clear = $('memoryClear');
+  let armed = null;
+  const disarm = ()=>{ clearTimeout(armed); armed = null; clear.textContent = 'DELETE ALL MEMORIES'; };
+  clear.onclick = ()=>{
+    if(!memories.length){ memoryMsg('There are no memories to delete.'); return; }
+    if(!armed){ clear.textContent = 'TAP AGAIN TO DELETE EVERYTHING'; armed = setTimeout(disarm, 5000); return; }
+    disarm(); changeMemories(()=>{ memories = []; }); memoryMsg('All memories deleted.');
+  };
+})();
+
+// ---------- background searches ----------
+let searches = [];   // { topic, text, done, failed, voice, delivered, abort, started }
+let quietSince = 0, deliverTimer = null;
+
+function renderTop(){
+  const button = (text, label, onTap)=>{
+    const b = document.createElement('button');
+    b.textContent = text; b.setAttribute('aria-label', label); b.onclick = onTap;
+    return b;
+  };
+  document.getElementById('searches').replaceChildren(
+    ...searches.filter(t => !t.done).map(t => button(`Searching: ${t.topic}  ✕`, `Stop searching: ${t.topic}`, ()=>{ endSearch(t); log(`Search stopped: ${t.topic}.`); })),
+    ...notices.map(n => button(`${n.action} · ${n.text}`, `${n.action}: ${n.text}`, ()=>{ notices = notices.filter(x => x !== n); renderTop(); n.onTap(); }))
+  );
+}
+function endSearch(t){
+  t.abort.abort();
+  if(t.delivered && t.voice && !t.done) t.voice.finish();   // let the current words finish, then close the voice
+  searches = searches.filter(x => x !== t);
+  renderTop();
+}
+function stopAllSearches(){ searches.slice().forEach(endSearch); }
+
+async function startSearch(input, alreadySaid){
+  const question = String(input.question || '').slice(0, 1000).trim();
+  const topic = String(input.topic || 'your question').slice(0, 40).trim();
+  if(!question) return;
+  if(searches.filter(t => !t.done).length >= MAX_SEARCHES){ log('Too many searches at once; skipped one.', 'warn'); return; }
+  const t = { topic, filler: String(input.small_talk || '').slice(0, 400).trim(), turnNo, text: '', shown: false, done: false, failed: false, voice: null, delivered: false, abort: new AbortController(), started: performance.now() };
+  searches.push(t); renderTop();
+  log(`Searching in the background: ${topic}.`);
+  if(!deliverTimer) deliverTimer = setInterval(deliverNext, 150);
+  const limit = setTimeout(()=> t.abort.abort(), SEARCH_LIMIT_MS);
+  try{
+    const out = await callClaude({
+      system: systemPrompt(SEARCH_RULES),
+      messages: [{ role: 'user', content: `${question}\n\n(You have just said to the user: "${alreadySaid}")` }], abort: t.abort,
+      tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }],
+      onText: (piece)=>{ t.text += piece; if(t.delivered) showSearch(t, piece); },
+      // Anything written before a search is only a preamble; drop it unless it's already being read out.
+      onPause: ()=>{ t.searched = true; if(!t.delivered) t.text = ''; else if(t.voice) t.voice.flush(); }
+    });
+    if(!t.text.trim()) t.text = out.text;
+  }catch(err){
+    if(!searches.includes(t)) return;   // you stopped it, or the app locked
+    t.failed = true;
+    log(`Search failed (${topic}): ${err.message}`, 'warn');
+    const sorry = t.text.trim() ? ' The search was cut off there.' : `I couldn't finish looking up ${topic}.`;
+    t.text += sorry;
+    if(t.delivered) showSearch(t, sorry);
+  }finally{ clearTimeout(limit); }
+  if(!searches.includes(t)) return;
+  t.done = true; renderTop();
+  remember('assistant', t.text);
+  log(`Search finished after ${((performance.now() - t.started) / 1000).toFixed(1)}s: ${topic}.`, 'ok');
+  if(t.delivered) finishSearch(t);
+}
+// Runs a few times a second while searches are active.
+function deliverNext(){
+  if(!searches.length){ clearInterval(deliverTimer); deliverTimer = null; quietSince = 0; return; }
+  // Never while you are talking, being transcribed, or waiting for an answer, or while another result is still being written.
+  if(state.locked || listening || els.micBtn.disabled || turn || searches.some(t => t.delivered && !t.muted && !t.done)){ quietSince = 0; return; }
+  if(voiceNow) quietSince = 0; else if(!quietSince) quietSince = performance.now();
+  const quiet = quietSince ? performance.now() - quietSince : 0;
+
+  const t = searches.find(x => !x.delivered && (x.done || (x.searched && x.text.trim())));
+  if(t){ if(voiceNow || quiet > 250) deliver(t); return; }
+
+  // Still searching and it has gone quiet: carry on the conversation, once per search.
+  const waiting = searches.find(x => !x.delivered && x.filler && x.turnNo === turnNo);
+  if(waiting && state.autoSpeak && quiet > 1200){
+    const line = waiting.filler; waiting.filler = '';
+    const voice = startVoice(()=>{});
+    if(!voice) return;
+    setCaption(plain(line), false);
+    remember('assistant', line);
+    voice.add(line); voice.finish();
+  }
+}
+function deliver(t){
+  t.delivered = true;
+  t.before = state.autoSpeak ? '' : `${els.caption.textContent}\n\n`;   // with voice off, keep the last reply readable
+  const reveal = ()=>{ if(!t.muted){ t.shown = true; setCaption(t.before + plain(t.text), false); } };
+  t.voice = state.autoSpeak ? (voiceNow || startVoice(()=>{})) : null;
+  if(t.voice){
+    // Queued behind whatever JARVIS is saying, so it finishes its sentence and flows straight on.
+    t.voice.mark(()=>{ log(`Reading out: ${t.topic}.`); reveal(); });
+    t.voice.add(t.text);
+  } else reveal();
+  if(t.done) finishSearch(t);
+}
+function showSearch(t, piece){
+  if(t.muted) return;
+  if(t.shown) setCaption(t.before + plain(t.text), false);
+  if(t.voice) t.voice.add(piece);
+}
+async function finishSearch(t){
+  const voice = t.voice;
+  const problem = voice && !t.muted ? await voice.finish() : '';
+  if(!t.delivered || t.voice !== voice) return;   // it was postponed because you started talking first
+  if(!t.shown && !t.muted){ t.shown = true; setCaption(t.before + plain(t.text), false); }   // the voice failed: show the text anyway
+  if(!t.muted) noteVoiceProblem(problem, t.before + plain(t.text));
+  searches = searches.filter(x => x !== t);
+}
+function noteVoiceProblem(problem, shown){
+  if(problem && shown && !state.locked && !turn && !listening && els.caption.textContent.startsWith(shown)){
+    setCaption(`${els.caption.textContent}\n\n(No voice: ElevenLabs couldn't play ${problem === 'part' ? 'all of ' : ''}this. If you changed the voice model, try another in Settings.)`, false);
+  }
+}
+// You started talking. A result being read out stops, but stays in the conversation, so you can
+// ask JARVIS to go on. One that was still queued, and never heard, waits for the next quiet moment.
+function hushSearches(){
+  searches.forEach(t=>{
+    if(!t.delivered) return;
+    if(t.shown) t.muted = true;
+    else { t.delivered = false; t.voice = null; }
+  });
+}
+
+let turnNo = 0;    // counts your questions
 let turn = null;   // the question being answered right now
 function cancelTurn(){
   if(!turn) return;
   const t = turn; turn = null;
   state.busy = false; els.send.disabled = false;
   t.abort.abort();
+  remember('user', t.question); remember('assistant', t.soFar);
 }
 async function handleSend(){
   const text = els.input.value.trim();
   if(!text || state.busy || state.locked) return;
   els.input.value = '';
   state.busy = true; els.send.disabled = true;
-  const me = turn = { abort: new AbortController() };
+  const me = turn = { abort: new AbortController(), question: text, soFar: '' };
   const started = performance.now();
   const seconds = ()=> ((performance.now() - started) / 1000).toFixed(1) + 's';
-  stopSpeaking();
+  turnNo++;
+  hushSearches(); stopSpeaking();
   const voice = state.autoSpeak ? startVoice(()=> log(`First words spoken after ${seconds()}.`, 'ok')) : null;
   setCaption('Thinking…', true);
-  log('Sending your question…');
-  let final = '';
+  log(`Sending your question to ${model.claude}…`);
+  let final = '', calls = [];
+  const rules = state.webLookup ? TALK_RULES : '';
+  const memoryTools = memoryOn ? MEMORY_TOOLS : [];
+  const running = searches.filter(t => !t.done).map(t => t.topic);
   try{
-    final = await callClaude(text, (piece, soFar)=>{
-      if(turn !== me) return;
-      setCaption(soFar.trim(), false);
-      if(voice) voice.add(piece);
-    }, me.abort);
+    const ask = tools => callClaude({
+      system: systemPrompt(rules + memoryPrompt() + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
+      messages: [...chatLog, { role: 'user', content: text }],
+      tools: tools.length ? tools : null,
+      abort: me.abort,
+      onText: (piece, soFar)=>{
+        if(turn !== me) return;
+        if(!me.soFar) log(`Claude started writing after ${seconds()}.`);
+        me.soFar = soFar;
+        setCaption(plain(soFar), false);
+        if(voice) voice.add(piece);
+      },
+      onPause: ()=>{ if(turn === me && voice) voice.flush(); }   // say it now, don't wait for more text
+    });
+    let out = await ask([...(state.webLookup ? [SEARCH_TOOL] : []), ...memoryTools]);
     if(turn !== me) return;
-    setCaption(final, false);
+    calls = out.calls;
+    final = out.text;
+    if(!final && calls.some(c => c.name === 'search_web')){ final = 'Let me check that.'; if(voice) voice.add(final); }
+    if(!final){   // it only saved a note and said nothing, so ask again for the spoken reply
+      final = (await ask([])).text;
+      if(turn !== me) return;
+    }
+    setCaption(plain(final), false);
+    remember('user', text); remember('assistant', final);
     log(`Reply finished after ${seconds()}.`, 'ok');
   }catch(err){
     if(turn !== me) return;   // you interrupted it, or the app locked
     log(`ERROR: ${err.message}`, 'warn');
     final = err.partial || '';
-    setCaption(final ? `${final}\n\n(Cut off: ${err.message}.)` : `Console error: ${err.message}`, false);
+    if(final){ remember('user', text); remember('assistant', final); }
+    setCaption(final ? `${plain(final)}\n\n(Cut off: ${err.message}.)` : `Console error: ${err.message}`, false);
   }finally{
     if(turn === me){ turn = null; state.busy = false; els.send.disabled = false; }
   }
-  if(!voice) return;
-  const problem = await voice.finish();
-  if(problem && final && !state.locked && !turn && !listening && els.caption.textContent.startsWith(final)){
-    setCaption(`${els.caption.textContent}\n\n(No voice: ElevenLabs couldn't play ${problem === 'part' ? 'all of ' : ''}this. If you changed the voice model, try another in Settings.)`, false);
+  let saved = 0;
+  for(const c of calls){
+    if(c.name === 'search_web') startSearch(c.input, plain(final));
+    else if(memoryOn && c.name === 'save_memory' && saved++ < 3) saveMemory(c.input);
+    else if(memoryOn && c.name === 'forget_memory') forgetMemory(c.input);
   }
+  if(voice) noteVoiceProblem(await voice.finish(), plain(final));
 }
 function primeAudio(){
   // Browsers only allow an AudioContext to actually produce sound if it's
@@ -388,13 +831,11 @@ els.input.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ primeAudio(); 
 // ---------- Speech-to-text: ElevenLabs Scribe ----------
 // Audio is recorded only while the mic button is held, then sent once on release.
 const MAX_LISTEN_MS = 30000;   // failsafe in case a release event is missed
-const MIC_IDLE_MS = 10000;     // mic is switched off this long after the last use
 let listening = false, holdId = 0, heldSince = 0;
 let mediaStream = null, mediaRecorder = null, recordedChunks = [];
-let hardStopTimer = null, micIdleTimer = null;
+let hardStopTimer = null;
 
 function micOff(){
-  clearTimeout(micIdleTimer);
   if(mediaStream){ mediaStream.getTracks().forEach(t=>t.stop()); mediaStream = null; }
 }
 function stopListeningUI(){
@@ -410,7 +851,6 @@ function cancelRecording(){   // app hidden or locked: throw the audio away and 
   micOff();
 }
 async function openMic(){
-  clearTimeout(micIdleTimer);
   if(mediaStream && mediaStream.getAudioTracks().some(t => t.readyState === 'live')) return mediaStream;
   return navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
 }
@@ -438,6 +878,7 @@ async function startListening(){
     setCaption("This browser can't record audio here. Open JARVIS from its https address in Chrome.", false); return;
   }
   primeAudio();
+  hushSearches();
   cancelTurn();     // holding the mic interrupts JARVIS, even mid-answer
   stopSpeaking();   // so the mic doesn't pick up JARVIS's own voice
   const id = ++holdId;
@@ -473,17 +914,21 @@ async function endListening(){
   stopListeningUI();
   if(!recorder || recorder.state === 'inactive'){ setCaption('Hold the mic until it says Listening, then speak.', true); return; }
   mediaRecorder = null;
-  clearTimeout(micIdleTimer); micIdleTimer = setTimeout(micOff, MIC_IDLE_MS);
   const blob = await new Promise(resolve=>{
     recorder.onstop = ()=> resolve(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }));
     recorder.stop();
   });
+  // Mic off before JARVIS speaks: Android changes audio mode when the mic closes,
+  // and doing that mid-sentence can cut off the sound.
+  if(!listening) micOff();
   if(id !== holdId) return;
   if(Date.now() - heldSince < 400){ setCaption('Hold the mic while you speak, then release.', true); return; }
   setCaption('Transcribing…', true);
   els.micBtn.disabled = true;
   try{
+    const sentAt = performance.now();
     const text = await transcribe(blob);
+    log(`Speech understood in ${((performance.now() - sentAt) / 1000).toFixed(1)}s.`);
     if(id !== holdId || state.locked) return;
     if(text){ els.input.value = text; handleSend(); }
     else setCaption("Didn't catch that. Try again.", true);
@@ -498,7 +943,11 @@ async function endListening(){
 
 // Hold-to-talk: press and hold the mic to speak, release to submit.
 // Pointer events cover mouse/touch/pen uniformly.
-els.micBtn.addEventListener('pointerdown', (e)=>{ e.preventDefault(); startListening(); });
+els.micBtn.addEventListener('pointerdown', (e)=>{
+  e.preventDefault();
+  try{ els.micBtn.setPointerCapture(e.pointerId); }catch(err){}   // keep recording even if your finger slides off
+  startListening();
+});
 els.micBtn.addEventListener('pointerup', endListening);
 els.micBtn.addEventListener('pointercancel', endListening);
 els.micBtn.addEventListener('pointerleave', endListening);
@@ -932,6 +1381,7 @@ const FIRST_CLIP_MIN = 20;      // keep the first clip short so speech starts ea
 const NEXT_CLIP_MIN = 90;       // later clips are longer, which sounds more natural
 const CLIP_MAX = 400;           // split very long sentences here
 const SPEECH_LIMIT = 5000;      // characters spoken per reply, to cap ElevenLabs cost
+const CLIP_GAP = 0.12;          // seconds of breathing room between clips
 const CLIPS_AT_ONCE = 2;        // within the limit of every ElevenLabs plan
 const ABBREVIATION = /(?:^|[\s("'])(?:[A-Za-z]|[A-Z](?:\.[A-Z])+|mr|mrs|ms|dr|prof|inc|corp|co|ltd|vs|etc|approx|est|no|st|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec|e\.g|i\.e)\.$/i;
 
@@ -960,13 +1410,16 @@ function startVoice(onFirstSound){
   primeAudio();
   const voiceId = keys.voiceId || document.getElementById('voiceSelect').value;
   const abort = new AbortController();
-  const ready = new Map(), playing = new Set();
+  const ready = new Map(), playing = new Set(), marks = new Map();
+  const cues = model.voice.startsWith('eleven_v4');   // only these voices understand [laughs] and the like
   let pending = '', waiting = [], cut = 0, loading = 0, nextToPlay = 0, playAt = 0;
   let spoken = 0, played = 0, ended = false, stopped = false, failed = false, settle;
   const finished = new Promise(resolve=>{ settle = resolve; });
 
   const me = voiceNow = {
     add(text){ pending += text; cutClips(false); },
+    flush(){ cutClips(true); },
+    mark(fn){ ended = false; cutClips(true); marks.set(cut, fn); },   // fn runs when the next clip starts playing
     finish(){ ended = true; cutClips(true); checkDone(); return finished; },   // resolves: '' ok, 'all' or 'part' failed
     stop(){ close(''); }
   };
@@ -989,9 +1442,10 @@ function startVoice(onFirstSound){
     while(pending){
       const end = clipEnd(pending, cut ? NEXT_CLIP_MIN : FIRST_CLIP_MIN) || (all ? pending.length : 0);
       if(!end) break;
-      const clip = pending.slice(0, end).replace(/[*_#`]/g, '').trim();
+      let clip = pending.slice(0, end).replace(/[*_#`]/g, '').trim();
+      if(!cues) clip = clip.replace(CUE, '');
       pending = pending.slice(end);
-      if(!/[\p{L}\p{N}]/u.test(clip)) continue;
+      if(!/[\p{L}\p{N}]/u.test(clip.replace(CUE, ''))) continue;
       if(spoken + clip.length > SPEECH_LIMIT){ if(spoken <= SPEECH_LIMIT) log('Long reply: the rest is shown but not spoken.', 'warn'); spoken = SPEECH_LIMIT + 1; pending = ''; break; }
       spoken += clip.length;
       waiting.push([cut++, clip]);
@@ -1025,11 +1479,13 @@ function startVoice(onFirstSound){
     while(ready.has(nextToPlay)){
       const src = audioCtx.createBufferSource();
       src.buffer = ready.get(nextToPlay);
-      ready.delete(nextToPlay++);
+      ready.delete(nextToPlay);
+      const mark = marks.get(nextToPlay++);
       visualOn();
       src.connect(analyser);
-      playAt = Math.max(playAt, audioCtx.currentTime + 0.02);
+      playAt = Math.max(playAt + CLIP_GAP, audioCtx.currentTime + 0.02);
       src.start(playAt);
+      if(mark) setTimeout(()=>{ if(!stopped) mark(); }, Math.max(0, (playAt - audioCtx.currentTime) * 1000));
       playAt += src.buffer.duration;
       playing.add(src);
       src.onended = ()=>{ playing.delete(src); src.disconnect(); checkDone(); };
@@ -1100,7 +1556,7 @@ if(oldTrading.length) log(`Erased ${oldTrading.length} saved items from the old 
 
 if(window.top !== window.self){ document.body.replaceChildren('JARVIS cannot run inside another page.'); }
 else if(!(window.crypto && crypto.subtle)){ setCaption('Open JARVIS from its https address. Encryption is not available here.', false); }
-else showLock(localStorage.getItem(VAULT) ? 'unlock' : 'create');
+else showLock(localStorage.getItem(VAULT) ? 'unlock' : 'create', true);
 
 if('serviceWorker' in navigator){
   window.addEventListener('load', ()=>{

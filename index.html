@@ -59,7 +59,7 @@
   #wave{width:100%;height:100%;display:block;}
 
   .caption{
-    width:100%;max-width:440px;min-height:2.6em;max-height:5.6em;overflow-y:auto;
+    width:100%;max-width:440px;height:6em;overflow-y:auto;
     text-align:center;font-size:13.5px;line-height:1.5;color:var(--text);
     padding:0 8px;flex-shrink:0;
   }
@@ -99,6 +99,22 @@
   .pick{display:block;font-size:13px;margin:10px 0 6px;}
   .pick-select{width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:11px 10px;font-family:var(--sans);font-size:14px;outline:none;}
   .pick-select:focus{border-color:var(--violet);}
+
+  /* ---------- background searches ---------- */
+  .searches{position:fixed;z-index:4;top:calc(10px + var(--safe-t));left:14px;right:60px;display:flex;flex-direction:column;align-items:flex-start;gap:8px;}   /* fixed, so the mic never moves */
+  .searches:empty{display:none;}
+  .searches button{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--sans);font-size:13px;color:var(--text);
+    background:var(--panel-2);border:1px solid var(--violet);border-radius:16px;padding:9px 14px;cursor:pointer;animation:searching 1.6s ease-in-out infinite;}
+  @keyframes searching{50%{border-color:var(--pink);}}
+  @media (prefers-reduced-motion:reduce){.searches button{animation:none;}}
+
+  /* ---------- memory ---------- */
+  .note{font-size:13px;line-height:1.5;color:rgba(230,225,255,.7);margin:4px 0 8px;}
+  .note:empty{margin:0;}
+  .mem{display:flex;gap:8px;align-items:flex-start;margin-bottom:8px;}
+  .mem textarea{flex:1;min-width:0;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--sans);font-size:14px;line-height:1.4;outline:none;resize:vertical;}
+  .mem textarea:focus{border-color:var(--violet);}
+  .mem button{width:40px;height:40px;flex-shrink:0;border-radius:6px;background:var(--panel-2);border:1px solid var(--border);color:var(--text);font-size:15px;cursor:pointer;}
 
   /* ---------- passcode lock ---------- */
   .lock{position:fixed;inset:0;z-index:30;display:none;align-items:center;justify-content:center;background:rgba(5,4,13,.82);padding:20px;}
@@ -166,6 +182,8 @@
 
     <div class="caption pending" id="caption">JARVIS online. Tap the mic, or type a question below.</div>
 
+    <div class="searches" id="searches" aria-live="polite"></div>
+
     <div class="text-row">
       <button class="mic-btn" id="micBtn" title="Hold to talk, release to send">🎙</button>
       <input id="inputBox" type="text" placeholder="Ask JARVIS…" autocomplete="off" enterkeyhint="send">
@@ -187,7 +205,9 @@
     <input id="elevenKey" type="password" placeholder="ElevenLabs API key (voice in and out)">
     <button class="action" id="saveKeysBtn">💾 SAVE KEYS</button>
     <button class="action" id="changePassBtn">CHANGE PASSCODE</button>
+    <button class="action" id="fingerBtn">TURN ON FINGERPRINT UNLOCK</button>
     <button class="action" id="lockBtn">LOCK NOW</button>
+    <p class="note" id="fingerMsg" aria-live="polite"></p>
 
     <h3>BASE INSTRUCTIONS</h3>
     <p style="font-size:11px;color:var(--dim);margin:0 0 8px;line-height:1.5;">
@@ -195,6 +215,20 @@
     </p>
     <textarea id="baseInstructions" rows="5" placeholder="e.g. I run a small SaaS business. Keep numbers in USD. Always flag if something is speculative." style="width:100%;background:var(--panel-2);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--mono);font-size:12px;outline:none;resize:vertical;"></textarea>
     <button class="action" id="saveInstructionsBtn" style="margin-top:8px;">💾 SAVE INSTRUCTIONS</button>
+
+    <h3>MEMORY</h3>
+    <div class="toggle-row"><span>REMEMBER ACROSS CHATS</span><div class="switch" id="memoryToggle" role="switch" aria-label="Remember across chats" tabindex="0"></div></div>
+    <p class="note" id="memoryCount"></p>
+    <div id="memoryList"></div>
+    <button class="action" id="memoryBackup">BACK UP (ENCRYPTED FILE)</button>
+    <button class="action" id="memoryRestore">RESTORE FROM BACKUP</button>
+    <input type="file" id="memoryFile" accept=".json,application/json" hidden>
+    <div id="restoreBox" hidden>
+      <input id="restorePass" type="password" autocomplete="off" aria-label="Passcode used for this backup" placeholder="Passcode used for this backup" style="margin-top:8px;">
+      <button class="action" id="restoreGo">RESTORE</button>
+    </div>
+    <button class="action" id="memoryClear">DELETE ALL MEMORIES</button>
+    <p class="note" id="memoryMsg" aria-live="polite"></p>
 
     <h3>VOICE</h3>
     <div class="toggle-row"><span>AUTO-SPEAK REPLIES</span><div class="switch on" id="autoSpeakToggle"></div></div>
@@ -225,11 +259,12 @@
     <form id="lockForm" autocomplete="off">
       <h2 id="lockTitle"></h2>
       <p id="lockText"></p>
+      <button class="go" id="lockFinger" type="button" hidden>Unlock with fingerprint</button>
       <input id="lockPass" type="password" aria-label="Passcode" placeholder="Passcode" autocomplete="off">
       <input id="lockPass2" type="password" aria-label="Repeat passcode" placeholder="Repeat passcode" autocomplete="off">
       <p class="err" id="lockErr" aria-live="polite"></p>
       <button class="go" id="lockGo" type="submit"></button>
-      <button class="link" id="lockForgot" type="button">Forgot passcode? Erase saved keys</button>
+      <button class="link" id="lockForgot" type="button">Forgot passcode? Erase everything</button>
     </form>
   </div>
 
