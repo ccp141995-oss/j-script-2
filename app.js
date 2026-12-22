@@ -141,7 +141,7 @@ function lockNow(){
   vaultKey = vaultSalt = null; state.locked = true;
   fillSettings(); els.input.value = '';
   setCaption('Locked.', true);
-  cancelRecording(); stopSpeaking(); closeDrawer(); showLock('unlock');
+  cancelTurn(); cancelRecording(); stopSpeaking(); closeDrawer(); showLock('unlock');
 }
 function afterUnlock(){
   state.locked = false;
@@ -248,7 +248,8 @@ els.textVisToggle.onclick = ()=>{
 // ---------- Claude API ----------
 const SYSTEM = "You are JARVIS, a sharp financial analyst console spoken aloud to the user. Give concise, well-structured spoken-friendly answers about markets, investing concepts, and financial data. Avoid markdown formatting, tables, or code blocks — this response will be read aloud. Never give personalized investment recommendations — explain concepts and context, and note you are not a financial advisor when relevant. Keep responses under 120 words unless asked for depth.";
 
-async function callClaude(userText){
+// Reads a streamed reply. onText is called with each piece as it is written.
+async function callClaude(userText, onText, abort){
   if(!keys.anthropic) throw new Error('No Anthropic API key set — add one in Settings (⚙)');
   const base = keys.baseInstructions ? keys.baseInstructions.trim() + "\n\n" : "";
   const body = {
@@ -260,6 +261,7 @@ async function callClaude(userText){
     // next request instead of reprocessing it — cheaper and faster once the
     // system prompt or conversation history is long enough to qualify.
     cache_control: { type: "ephemeral" },
+    stream: true,
     messages: [{ role: 'user', content: userText }]
   };
   if(state.webLookup){
@@ -276,42 +278,96 @@ async function callClaude(userText){
       // client-side JS. That's an accepted tradeoff for a local single-user tool.
       "anthropic-dangerous-direct-browser-access": "true"
     },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal: abort.signal
   });
   if(!res.ok){
     const errBody = await res.text().catch(()=>'');
     throw new Error(`API error ${res.status}: ${errBody.slice(0,200)}`);
   }
-  const data = await res.json();
-  const u = data.usage || {};
-  if(u.cache_read_input_tokens || u.cache_creation_input_tokens){
-    log(`Cache: ${u.cache_read_input_tokens||0} read, ${u.cache_creation_input_tokens||0} written, ${u.input_tokens||0} fresh.`, 'ok');
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '', reply = '', needSpace = false, stop = '';
+  const usage = {};
+  const handle = (ev)=>{
+    if(ev.type === 'message_start') Object.assign(usage, ev.message.usage);
+    else if(ev.type === 'content_block_start' && ev.content_block.type !== 'text') needSpace = true;   // a search happened in between
+    else if(ev.type === 'content_block_delta' && ev.delta.type === 'text_delta'){
+      let t = ev.delta.text;
+      if(needSpace && reply && !/\s$/.test(reply) && !/^\s/.test(t)) t = ' ' + t;
+      needSpace = false;
+      reply += t; onText(t, reply);
+    }
+    else if(ev.type === 'message_delta') stop = ev.delta.stop_reason || stop;
+    else if(ev.type === 'error') throw new Error(ev.error && ev.error.message || 'the reply was interrupted');
+  };
+  try{
+    while(true){
+      // Claude sends regular keep-alive signals, so a long silence means the connection died.
+      let timer;
+      const idle = new Promise((_, reject)=>{ timer = setTimeout(()=> reject(new Error('the connection to Claude went quiet')), 60000); });
+      const { done, value } = await Promise.race([reader.read(), idle]).finally(()=> clearTimeout(timer));
+      if(done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for(const line of lines) if(line.startsWith('data:')) handle(JSON.parse(line.slice(5)));
+    }
+    if(!stop) throw new Error('the connection dropped before the reply finished');
+  }catch(err){
+    abort.abort();
+    err.partial = reply.trim();
+    throw err;
   }
-  // With web lookup one sentence can arrive in several pieces: join pieces directly,
-  // and only add a space where a search happened in between.
-  const reply = data.content.map(b => b.type === 'text' ? b.text : ' ').join('').replace(/ {2,}/g, ' ').trim();
-  if(!reply) throw new Error('Claude returned an empty reply. Try again, or pick another model in Settings.');
-  return reply;
+  if(usage.cache_read_input_tokens || usage.cache_creation_input_tokens){
+    log(`Cache: ${usage.cache_read_input_tokens||0} read, ${usage.cache_creation_input_tokens||0} written, ${usage.input_tokens||0} fresh.`, 'ok');
+  }
+  if(stop !== 'end_turn') log(`Claude stopped early (${stop}).`, 'warn');
+  if(!reply.trim()) throw new Error('Claude returned an empty reply. Try again, or pick another model in Settings.');
+  return reply.trim();
 }
 
+let turn = null;   // the question being answered right now
+function cancelTurn(){
+  if(!turn) return;
+  const t = turn; turn = null;
+  state.busy = false; els.send.disabled = false;
+  t.abort.abort();
+}
 async function handleSend(){
   const text = els.input.value.trim();
   if(!text || state.busy || state.locked) return;
   els.input.value = '';
   state.busy = true; els.send.disabled = true;
+  const me = turn = { abort: new AbortController() };
+  const started = performance.now();
+  const seconds = ()=> ((performance.now() - started) / 1000).toFixed(1) + 's';
+  stopSpeaking();
+  const voice = state.autoSpeak ? startVoice(()=> log(`First words spoken after ${seconds()}.`, 'ok')) : null;
   setCaption('Thinking…', true);
   log('Sending your question…');
+  let final = '';
   try{
-    const reply = await callClaude(text);
-    if(state.locked) return;   // locked while waiting: don't show or speak it
-    setCaption(reply, false);
-    log('Response received.', 'ok');
-    if(state.autoSpeak) speak(reply);
+    final = await callClaude(text, (piece, soFar)=>{
+      if(turn !== me) return;
+      setCaption(soFar.trim(), false);
+      if(voice) voice.add(piece);
+    }, me.abort);
+    if(turn !== me) return;
+    setCaption(final, false);
+    log(`Reply finished after ${seconds()}.`, 'ok');
   }catch(err){
-    if(!state.locked) setCaption(`Console error: ${err.message}`, false);
+    if(turn !== me) return;   // you interrupted it, or the app locked
     log(`ERROR: ${err.message}`, 'warn');
+    final = err.partial || '';
+    setCaption(final ? `${final}\n\n(Cut off: ${err.message}.)` : `Console error: ${err.message}`, false);
   }finally{
-    state.busy = false; els.send.disabled = false;
+    if(turn === me){ turn = null; state.busy = false; els.send.disabled = false; }
+  }
+  if(!voice) return;
+  const problem = await voice.finish();
+  if(problem && final && !state.locked && !turn && !listening && els.caption.textContent.startsWith(final)){
+    setCaption(`${els.caption.textContent}\n\n(No voice: ElevenLabs couldn't play ${problem === 'part' ? 'all of ' : ''}this. If you changed the voice model, try another in Settings.)`, false);
   }
 }
 function primeAudio(){
@@ -376,12 +432,13 @@ async function transcribe(blob){
 }
 
 async function startListening(){
-  if(listening || state.busy || state.locked) return;
+  if(listening || state.locked) return;
   if(!keys.eleven){ setCaption('Add your ElevenLabs key in Settings to use the mic.', false); return; }
   if(!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) || typeof MediaRecorder === 'undefined'){
     setCaption("This browser can't record audio here. Open JARVIS from its https address in Chrome.", false); return;
   }
   primeAudio();
+  cancelTurn();     // holding the mic interrupts JARVIS, even mid-answer
   stopSpeaking();   // so the mic doesn't pick up JARVIS's own voice
   const id = ++holdId;
   listening = true; els.micBtn.classList.add('listening');
@@ -554,7 +611,7 @@ els.micBtn.addEventListener('contextmenu', e=> e.preventDefault());   // a long 
 const canvas = document.getElementById('wave');
 const shell = document.querySelector('.sphere-shell');
 
-let audioCtx, analyser, sourceNode;
+let audioCtx, analyser;
 let freqData = null, reactive = false;
 
 /* ---- Simplex noise (Ashima/Stefan Gustavson, public domain) ---- */
@@ -849,41 +906,19 @@ function animateBlob(){
 }
 requestAnimationFrame(animateBlob);
 
-let visualCleanup = null;
-function visualize(audioEl){
-  if(visualCleanup) visualCleanup();
-  if(!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)();
-  if(audioCtx.state === 'suspended') audioCtx.resume();
-  if(sourceNode) sourceNode.disconnect();
-  sourceNode = audioCtx.createMediaElementSource(audioEl);
-  analyser = audioCtx.createAnalyser();
-  analyser.fftSize = 128;
-  sourceNode.connect(analyser);
-  analyser.connect(audioCtx.destination);
+let visualTimer = null;
+function visualOn(){
+  if(!analyser){
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 128;
+    analyser.connect(audioCtx.destination);
+  }
+  if(visualTimer) return;
   freqData = new Uint8Array(analyser.frequencyBinCount);
   reactive = true;
-  let pollId = setInterval(()=>{ if(analyser) analyser.getByteFrequencyData(freqData); }, 40);
-  visualCleanup = ()=>{ clearInterval(pollId); freqData = null; reactive = false; visualCleanup = null; };
+  visualTimer = setInterval(()=> analyser.getByteFrequencyData(freqData), 40);
 }
-
-// ---------- Voice output: ElevenLabs only ----------
-let currentAudio = null, speakId = 0;
-function stopSpeaking(){
-  speakId++;
-  if(currentAudio){ currentAudio.pause(); URL.revokeObjectURL(currentAudio.src); currentAudio = null; }
-  if(visualCleanup) visualCleanup();
-}
-function playAudioBlob(blob){
-  const audio = new Audio(URL.createObjectURL(blob));
-  currentAudio = audio;
-  const done = ()=>{ if(currentAudio === audio) stopSpeaking(); };
-  audio.onended = done;
-  return new Promise((resolve, reject)=>{
-    audio.onerror = ()=>{ done(); reject(new Error('the audio could not be decoded')); };
-    audio.play().then(()=>{ if(currentAudio === audio) visualize(audio); resolve(); })
-      .catch(err=>{ done(); reject(err); });
-  });
-}
+function visualOff(){ clearInterval(visualTimer); visualTimer = null; freqData = null; reactive = false; }
 
 function fetchWithTimeout(url, options, ms){
   const timeout = new Promise((_, reject)=>{
@@ -892,40 +927,116 @@ function fetchWithTimeout(url, options, ms){
   return Promise.race([fetch(url, options), timeout]);
 }
 
-async function speak(text){
-  stopSpeaking();
-  const id = speakId;
-  if(!keys.eleven){ log('Add your ElevenLabs key in Settings to hear replies.', 'warn'); return; }
-  const voiceId = keys.voiceId || document.getElementById('voiceSelect').value;
-  const cleanText = text.slice(0, 2000);
-  log('Requesting ElevenLabs synthesis…');
-  try{
-    const res = await fetchWithTimeout(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "xi-api-key": keys.eleven,
-        "Accept": "audio/mpeg"
-      },
-      body: JSON.stringify({
-        text: cleanText,
-        model_id: model.voice,
-        voice_settings: { stability: 0.5, similarity_boost: 0.75 }
-      })
-    }, 20000);
-    if(!res.ok){
-      const errBody = await res.text().catch(()=>'');
-      throw new Error(`ElevenLabs error ${res.status}: ${errBody.slice(0,200)}`);
-    }
-    const blob = await res.blob();
-    if(id !== speakId) return;   // you started talking, or locked the app
-    await playAudioBlob(blob);
-    log('Playing ElevenLabs audio.', 'ok');
-  }catch(err){
-    if(id !== speakId) return;
-    log(`Voice failed, so this reply is text only: ${err.message}`, 'warn');
-    setCaption(`${text}\n\n(No voice: ElevenLabs couldn't play this. If you changed the voice model, try another in Settings.)`, false);
+// ---------- Voice output: ElevenLabs only, streamed sentence by sentence ----------
+const FIRST_CLIP_MIN = 20;      // keep the first clip short so speech starts early
+const NEXT_CLIP_MIN = 90;       // later clips are longer, which sounds more natural
+const CLIP_MAX = 400;           // split very long sentences here
+const SPEECH_LIMIT = 5000;      // characters spoken per reply, to cap ElevenLabs cost
+const CLIPS_AT_ONCE = 2;        // within the limit of every ElevenLabs plan
+const ABBREVIATION = /(?:^|[\s("'])(?:[A-Za-z]|[A-Z](?:\.[A-Z])+|mr|mrs|ms|dr|prof|inc|corp|co|ltd|vs|etc|approx|est|no|st|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec|e\.g|i\.e)\.$/i;
+
+// Returns the end index of the first good place to split, or 0 if it should wait for more text.
+function clipEnd(text, min){
+  const re = /[.!?…:]["')\]”’]*\s+|\n+/g;
+  let m;
+  while((m = re.exec(text))){
+    const end = m.index + m[0].length;
+    if(end < min) continue;
+    if(end > CLIP_MAX) break;
+    if(m[0][0] === '.' && ABBREVIATION.test(text.slice(0, m.index + 1))) continue;
+    return end;
   }
+  if(text.length <= CLIP_MAX) return 0;
+  const space = Math.max(text.lastIndexOf(', ', CLIP_MAX), text.lastIndexOf('; ', CLIP_MAX));
+  return space > min ? space + 2 : (text.lastIndexOf(' ', CLIP_MAX) + 1 || CLIP_MAX);
+}
+
+let voiceNow = null;
+function stopSpeaking(){ if(voiceNow) voiceNow.stop(); }
+
+function startVoice(onFirstSound){
+  stopSpeaking();
+  if(!keys.eleven){ log('Add your ElevenLabs key in Settings to hear replies.', 'warn'); return null; }
+  primeAudio();
+  const voiceId = keys.voiceId || document.getElementById('voiceSelect').value;
+  const abort = new AbortController();
+  const ready = new Map(), playing = new Set();
+  let pending = '', waiting = [], cut = 0, loading = 0, nextToPlay = 0, playAt = 0;
+  let spoken = 0, played = 0, ended = false, stopped = false, failed = false, settle;
+  const finished = new Promise(resolve=>{ settle = resolve; });
+
+  const me = voiceNow = {
+    add(text){ pending += text; cutClips(false); },
+    finish(){ ended = true; cutClips(true); checkDone(); return finished; },   // resolves: '' ok, 'all' or 'part' failed
+    stop(){ close(''); }
+  };
+  function close(problem){
+    if(stopped) return;
+    stopped = true;
+    abort.abort();
+    playing.forEach(p=>{ p.onended = null; try{ p.stop(); }catch(e){} p.disconnect(); });
+    playing.clear();
+    if(voiceNow === me){ voiceNow = null; visualOff(); }
+    settle(problem);
+  }
+  function checkDone(){
+    if(stopped || playing.size) return;
+    if(failed) close(played ? 'part' : 'all');
+    else if(ended && !waiting.length && !loading && !ready.size) close('');
+  }
+  function cutClips(all){
+    if(stopped || failed) return;
+    while(pending){
+      const end = clipEnd(pending, cut ? NEXT_CLIP_MIN : FIRST_CLIP_MIN) || (all ? pending.length : 0);
+      if(!end) break;
+      const clip = pending.slice(0, end).replace(/[*_#`]/g, '').trim();
+      pending = pending.slice(end);
+      if(!/[\p{L}\p{N}]/u.test(clip)) continue;
+      if(spoken + clip.length > SPEECH_LIMIT){ if(spoken <= SPEECH_LIMIT) log('Long reply: the rest is shown but not spoken.', 'warn'); spoken = SPEECH_LIMIT + 1; pending = ''; break; }
+      spoken += clip.length;
+      waiting.push([cut++, clip]);
+    }
+    load();
+  }
+  function load(){
+    while(!stopped && !failed && loading < CLIPS_AT_ONCE && waiting.length){
+      const [n, clip] = waiting.shift();
+      loading++;
+      fetchClip(clip).then(audio=>{ if(!stopped && !failed){ ready.set(n, audio); play(); } })
+        .catch(err=>{
+          if(stopped || failed) return;
+          failed = true; waiting = []; pending = ''; ready.clear();
+          log(`Voice failed: ${err.message}`, 'warn');
+        })
+        .finally(()=>{ loading--; load(); checkDone(); });
+    }
+  }
+  async function fetchClip(clip){
+    const res = await fetchWithTimeout(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'xi-api-key': keys.eleven, 'Accept': 'audio/mpeg' },
+      body: JSON.stringify({ text: clip, model_id: model.voice, voice_settings: { stability: 0.5, similarity_boost: 0.75 } }),
+      signal: abort.signal
+    }, 20000);
+    if(!res.ok) throw new Error(`ElevenLabs error ${res.status}: ${(await res.text().catch(()=>'')).slice(0,200)}`);
+    return audioCtx.decodeAudioData(await res.arrayBuffer());
+  }
+  function play(){   // queue clips back to back, always in order
+    while(ready.has(nextToPlay)){
+      const src = audioCtx.createBufferSource();
+      src.buffer = ready.get(nextToPlay);
+      ready.delete(nextToPlay++);
+      visualOn();
+      src.connect(analyser);
+      playAt = Math.max(playAt, audioCtx.currentTime + 0.02);
+      src.start(playAt);
+      playAt += src.buffer.duration;
+      playing.add(src);
+      src.onended = ()=>{ playing.delete(src); src.disconnect(); checkDone(); };
+      if(!played++) onFirstSound();
+    }
+  }
+  return me;
 }
 
 async function listVoices(){
