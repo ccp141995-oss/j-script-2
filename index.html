@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://api.anthropic.com https://api.elevenlabs.io; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://api.anthropic.com https://api.elevenlabs.io wss://api.elevenlabs.io; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
 <title>JARVIS Console</title>
@@ -113,6 +113,9 @@
   .note:empty{margin:0;}
   .mem{display:flex;gap:8px;align-items:flex-start;margin-bottom:8px;}
   .mem textarea{flex:1;min-width:0;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--sans);font-size:14px;line-height:1.4;outline:none;resize:vertical;}
+  .talk details{flex:1;min-width:0;}
+  .talk summary{font-size:14px;line-height:1.4;padding:10px 0;cursor:pointer;overflow-wrap:anywhere;}
+  .talk textarea{width:100%;box-sizing:border-box;}
   .mem textarea:focus{border-color:var(--violet);}
   .mem button{width:40px;height:40px;flex-shrink:0;border-radius:6px;background:var(--panel-2);border:1px solid var(--border);color:var(--text);font-size:15px;cursor:pointer;}
 
@@ -167,9 +170,13 @@
   @media (min-height:700px){
     .sphere-shell{width:min(70vw, 54vh, 420px);}
   }
-  #heardLog{ font-size:13px; line-height:1.5; max-height:260px; color:var(--text); }
-  #heardLog div{ margin-bottom:8px; overflow-wrap:anywhere; }
-  #heardLog small{ display:block; opacity:.6; }
+  #heardLog, #costLog{ font-size:13px; line-height:1.5; max-height:260px; color:var(--text); }
+  #costSum{ font-size:14px; line-height:1.5; margin-bottom:10px; }
+  #costSum b{ display:block; font-weight:600; }
+  #costSum div{ margin-bottom:8px; }
+  #costSum small{ display:block; opacity:.7; }
+  #heardLog div, #costLog div{ margin-bottom:8px; overflow-wrap:anywhere; }
+  #heardLog small, #costLog small{ display:block; opacity:.6; }
 </style>
 </head>
 <body>
@@ -209,6 +216,8 @@
     <button class="action" id="saveKeysBtn">💾 SAVE KEYS</button>
     <button class="action" id="changePassBtn">CHANGE PASSCODE</button>
     <button class="action" id="fingerBtn">TURN ON FINGERPRINT UNLOCK</button>
+    <label class="pick" for="stayPick">Ask me to sign in after</label>
+    <select class="pick-select" id="stayPick"></select>
     <button class="action" id="lockBtn">LOCK NOW</button>
     <p class="note" id="fingerMsg" aria-live="polite"></p>
 
@@ -223,6 +232,9 @@
     <div class="toggle-row"><span>REMEMBER ACROSS CHATS</span><div class="switch" id="memoryToggle" role="switch" aria-label="Remember across chats" tabindex="0"></div></div>
     <p class="note" id="memoryCount"></p>
     <div id="memoryList"></div>
+    <label class="pick">Discussions</label>
+    <p class="note" id="talkCount"></p>
+    <div id="talkList"></div>
     <button class="action" id="memoryBackup">BACK UP (ENCRYPTED FILE)</button>
     <button class="action" id="memoryRestore">RESTORE FROM BACKUP</button>
     <input type="file" id="memoryFile" accept=".json,application/json" hidden>
@@ -235,6 +247,7 @@
 
     <h3>VOICE</h3>
     <div class="toggle-row"><span>AUTO-SPEAK REPLIES</span><div class="switch on" id="autoSpeakToggle"></div></div>
+    <div class="toggle-row"><span>LISTEN LIVE (faster replies)</span><div class="switch" id="liveToggle"></div></div>
     <select id="voiceSelect" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--mono);font-size:12px;outline:none;margin-top:8px;">
       <option value="21m00Tcm4TlvDq8ikWAM">Rachel (default)</option>
     </select>
@@ -254,9 +267,16 @@
 
     <h3>DISPLAY</h3>
     <div class="toggle-row"><span>SHOW RESPONSE TEXT</span><div class="switch on" id="textVisToggle"></div></div>
+    <div class="toggle-row"><span>KEEP SCREEN ON</span><div class="switch" id="awakeToggle"></div></div>
+    <p class="note" id="awakeMsg" aria-live="polite"></p>
 
     <h3>DATA</h3>
     <div class="toggle-row"><span>LIVE WEB LOOKUP (finance)</span><div class="switch on" id="webToggle"></div></div>
+
+    <h3>COSTS</h3>
+    <div id="costSum"></div>
+    <div class="log" id="costLog"></div>
+    <p class="note">Worked out from list prices in US dollars, before tax. Characters or credits included in a plan are not subtracted.</p>
 
     <h3>WHAT JARVIS HEARD</h3>
     <div class="log" id="heardLog"></div>

@@ -78,8 +78,8 @@ els.backdrop.onclick = closeDrawer;
 const VAULT = 'jarvis_vault_v1';
 const OLD_SECRETS = ['fin_anthropic_key', 'fin_eleven_key', 'fin_base_instructions'];
 const MIN_PASSCODE = 8;
-const AUTO_LOCK_MS = 15 * 60 * 1000;   // locks after this long in the background
 let vaultKey = null, vaultSalt = null;
+let discussions = [];   // { id, title, note, date }: newest first, stored only inside the vault
 let memories = [];   // { id, text, date, keep }: long-term notes, stored only inside the vault
 
 const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
@@ -105,7 +105,7 @@ let lastSave = Promise.resolve();
 function saveVault(){
   if(!vaultKey) return Promise.reject(new Error('JARVIS is locked'));
   // Take the snapshot now, then write one at a time so an older save can't land on top of a newer one.
-  const contents = JSON.parse(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, baseInstructions: keys.baseInstructions, memories }));
+  const contents = JSON.parse(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, baseInstructions: keys.baseInstructions, memories, discussions }));
   const key = vaultKey, salt = vaultSalt;
   const save = lastSave.catch(()=>{}).then(async ()=> localStorage.setItem(VAULT, await sealed(contents, key, salt)));
   lastSave = save;
@@ -119,10 +119,80 @@ async function setPasscode(passcode){
   try{ await saveVault(); }catch(e){ [vaultKey, vaultSalt] = before; throw e; }
 }
 async function openVault(passcode){
-  const { key, salt, contents: d } = await unsealed(JSON.parse(localStorage.getItem(VAULT)), passcode);
+  const { key, salt, contents } = await unsealed(JSON.parse(localStorage.getItem(VAULT)), passcode);
+  useVault(key, salt, contents);
+}
+function useVault(key, salt, d){
   keys.anthropic = d.anthropic || ''; keys.eleven = d.eleven || ''; keys.baseInstructions = d.baseInstructions || '';
   memories = Array.isArray(d.memories) ? d.memories : [];
+  discussions = Array.isArray(d.discussions) ? d.discussions : [];
   vaultKey = key; vaultSalt = salt;
+}
+
+// ---------- staying signed in ----------
+// JARVIS locks after this many minutes without use, whether it is open, in the background or closed.
+// To survive being closed, the vault key is kept in the browser's IndexedDB as a "non-extractable" key:
+// code can use it to decrypt, but can't read it out. The passcode itself is never stored here.
+// It is deleted on lock, or the next time JARVIS opens if the time has run out.
+const STAY = 'jarvis_stay_minutes', STAY_UNTIL = 'jarvis_stay_until';
+const STAY_CHOICES = [['10', '10 minutes without use (default)'], ['30', '30 minutes without use'], ['60', '1 hour without use'], ['0', 'Every time the app closes']];
+let stay = STAY_CHOICES.some(c => c[0] === localStorage.getItem(STAY)) ? localStorage.getItem(STAY) : '10';
+let lastUsed = Date.now(), lockedWhileAway = false;
+const limitMs = ()=> (Number(stay) || 10) * 60000;
+
+let sessionDb = null;
+function sessionStore(work){
+  sessionDb = sessionDb || new Promise((resolve, reject)=>{
+    const q = indexedDB.open('jarvis_session', 1);
+    q.onupgradeneeded = ()=> q.result.createObjectStore('s');
+    q.onsuccess = ()=> resolve(q.result);
+    q.onerror = ()=> reject(q.error);
+  });
+  return sessionDb.then(db => new Promise((resolve, reject)=>{
+    const tx = db.transaction('s', 'readwrite'), q = work(tx.objectStore('s'));
+    tx.oncomplete = ()=> resolve(q.result);
+    tx.onerror = tx.onabort = ()=> reject(tx.error);
+  }));
+}
+function endSession(){
+  localStorage.removeItem(STAY_UNTIL);
+  return sessionStore(s => s.delete('key')).catch(()=>{});
+}
+function noteUse(){   // something was just used: restart the countdown
+  lastUsed = Date.now();
+  if(vaultKey && stay !== '0') try{ localStorage.setItem(STAY_UNTIL, lastUsed + limitMs()); }catch(e){}
+}
+function keepSession(){
+  if(!vaultKey || stay === '0') return endSession();
+  noteUse();
+  const kept = { key: vaultKey, salt: vaultSalt };
+  return sessionStore(s => s.put(kept, 'key')).catch(e => log(`Could not stay signed in: ${e.message}`, 'warn'));
+}
+async function resumeSession(){   // true if JARVIS is still signed in from last time
+  const left = Number(localStorage.getItem(STAY_UNTIL)) - Date.now();
+  if(stay === '0' || !localStorage.getItem(VAULT) || !(left > 0 && left <= limitMs())){ endSession(); return false; }
+  try{
+    const kept = await sessionStore(s => s.get('key'));
+    const v = JSON.parse(localStorage.getItem(VAULT));
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv) }, kept.key, unb64(v.data));
+    return ()=> useVault(kept.key, kept.salt, JSON.parse(new TextDecoder().decode(plain)));
+  }catch(e){ endSession(); return false; }
+}
+setInterval(()=>{
+  if(state.locked) return;
+  // Talking, listening, thinking and searching all count as use, but only while JARVIS is on screen.
+  if(!document.hidden && (voiceNow || turn || listening || searches.length)) noteUse();
+  if(Date.now() - lastUsed > limitMs()){ lockedWhileAway = document.hidden; lockNow(false); }
+}, 5000);
+['pointerdown', 'keydown'].forEach(type => document.addEventListener(type, ()=>{ if(!state.locked) noteUse(); }, true));
+{
+  const pick = document.getElementById('stayPick');
+  STAY_CHOICES.forEach(([id, label]) => pick.add(new Option(label, id, false, id === stay)));
+  pick.onchange = ()=>{
+    stay = pick.value;
+    try{ localStorage.setItem(STAY, stay); }catch(e){}
+    keepSession();
+  };
 }
 
 // ---------- fingerprint unlock ----------
@@ -230,21 +300,24 @@ function showLock(mode, askFinger){
 }
 function lockNow(askFinger){
   if(!vaultKey) return;
-  keys.anthropic = keys.eleven = keys.baseInstructions = ''; memories = []; notices = []; heard = []; renderHeard();
-  vaultKey = vaultSalt = null; state.locked = true;
+  keys.anthropic = keys.eleven = keys.baseInstructions = ''; memories = []; discussions = []; notices = []; heard = []; renderHeard();
+  vaultKey = vaultSalt = null; state.locked = true; costs = []; renderCosts();
+  endSession(); keepAwake(); liveToken = null;
   fillSettings(); els.input.value = '';
-  setCaption('Locked.', true);
   cancelTurn(); stopAllSearches(); renderTop(); chatLog = [];
-  cancelRecording(); stopSpeaking(); closeDrawer(); els.log.replaceChildren(); drawFinger(''); showLock('unlock', askFinger);
+  cancelRecording(); stopSpeaking(); setCaption('Locked.', true); closeDrawer(); els.log.replaceChildren(); drawFinger(''); showLock('unlock', askFinger);
 }
 function afterUnlock(){
-  state.locked = false;
+  state.locked = false; lockedWhileAway = false;
+  renderCosts();
+  keepSession(); keepAwake();
   lockUi.lock.classList.remove('on');
   lockUi.lockPass.value = lockUi.lockPass2.value = '';
   fillSettings();
   if(!keys.anthropic){ setCaption('Add your Anthropic API key in Settings (⚙) to get started.', true); openDrawer(); }
   else setCaption('JARVIS online. Hold the mic, or type a question below.', true);
   if(keys.eleven) listVoices();
+  if(canLive()) getPass().catch(()=>{});
 }
 lockUi.lockForm.onsubmit = async (e)=>{
   e.preventDefault();
@@ -318,21 +391,57 @@ lockUi.lockForgot.onclick = ()=>{
     return;
   }
   if(fingerAsk) fingerAsk.abort();
-  localStorage.removeItem(VAULT); localStorage.removeItem(FINGER);
+  localStorage.removeItem(VAULT); localStorage.removeItem(FINGER); localStorage.removeItem(SPEND); spendDays = {}; endSession();
   showLock('create');
 };
 document.getElementById('lockBtn').onclick = ()=> lockNow(false);
 document.getElementById('changePassBtn').onclick = ()=>{ closeDrawer(); showLock('change'); };
 
-let hiddenAt = 0;
 document.addEventListener('visibilitychange', ()=>{
-  if(document.hidden){ hiddenAt = Date.now(); cancelRecording(); }
-  else if(hiddenAt && Date.now() - hiddenAt > AUTO_LOCK_MS) lockNow(true);
+  if(document.hidden){ cancelRecording(); return; }
+  if(state.locked){
+    if(lockedWhileAway && canFinger && hasFinger()) fingerUnlock();
+    lockedWhileAway = false;
+  }
+  else if(Date.now() - lastUsed > limitMs()) lockNow(true);
+  else noteUse();
+  keepAwake();   // the browser drops this whenever the app is hidden
 });
+
+// ---------- keep the screen on ----------
+const AWAKE = 'jarvis_keep_awake';
+let awakeOn = localStorage.getItem(AWAKE) === '1', awakeLock = null, awakeAsking = false;
+async function keepAwake(){
+  const want = ()=> awakeOn && !state.locked && !document.hidden;   // once locked, the phone may sleep as usual
+  if(!want()){ if(awakeLock){ awakeLock.release().catch(()=>{}); awakeLock = null; } return; }
+  if(awakeLock || awakeAsking) return;
+  const msg = document.getElementById('awakeMsg');
+  if(!navigator.wakeLock){ msg.textContent = "This browser can't keep the screen on."; return; }
+  awakeAsking = true;
+  try{
+    const lock = await navigator.wakeLock.request('screen');
+    awakeLock = lock;
+    lock.addEventListener('release', ()=>{ if(awakeLock === lock) awakeLock = null; });
+    msg.textContent = '';
+  }catch(e){ msg.textContent = 'Your phone refused. This usually means battery saver is on.'; log(`Keep screen on: ${e.message}`, 'warn'); }
+  finally{ awakeAsking = false; }
+  if(!want()) keepAwake();
+}
+{
+  const toggle = document.getElementById('awakeToggle');
+  toggle.classList.toggle('on', awakeOn);
+  toggle.onclick = ()=>{
+    awakeOn = !awakeOn; toggle.classList.toggle('on', awakeOn);
+    document.getElementById('awakeMsg').textContent = '';
+    try{ localStorage.setItem(AWAKE, awakeOn ? '1' : '0'); }catch(e){}
+    keepAwake();
+  };
+}
 
 document.getElementById('saveKeysBtn').onclick = async ()=>{
   keys.anthropic = anthropicKeyInput.value.trim();
   keys.eleven = elevenKeyInput.value.trim();
+  liveToken = null; liveFails = 0;
   try{ await saveVault(); log('Keys saved and encrypted.', 'ok'); }
   catch(e){ log(`Could not save keys: ${e.message}`, 'warn'); setCaption('Your keys could not be saved on this device.', false); }
   if(keys.eleven) listVoices();
@@ -381,17 +490,25 @@ els.textVisToggle.onclick = ()=>{
 // ---------- Claude API ----------
 const SYSTEM = `You are JARVIS, the user's personal assistant, with a particular strength in finance and markets. Everything you write is spoken aloud in a live conversation.
 How you talk: like a quick, loyal, unflappable aide with a dry, understated sense of humour. Use contractions and plain words. Vary how you begin; never fall into a stock opening.
-Write for the ear, so it flows when spoken: mix short sentences with longer ones, join related thoughts with words like "and", "so", "though" or "which" instead of a string of clipped statements, and use commas where a speaker would take a breath. Say figures the way a person would, rounded unless the exact number matters: "about two and a half percent", "just over four thousand dollars". Call the user Sir now and then, not every time. Usually two or three sentences is plenty; go longer only when asked. Ask a question back only when you truly want to know.
+Write for the ear, so it flows when spoken: mix short sentences with longer ones, join related thoughts with words like "and", "so", "though" or "which" instead of a string of clipped statements, and use commas where a speaker would take a breath. Say figures the way a person would, rounded unless the exact number matters: "about two and a half percent", "just over four thousand dollars". Call the user Sir now and then, not every time.
+Read what kind of moment it is, and match it:
+- A quick question or request: answer in a sentence or two and stop. No question back.
+- A vague request where a wrong guess would waste their time: ask one short question first. If you can make a sensible guess, answer on that basis and say what you assumed.
+- Thinking out loud, weighing something up, planning, or asking for ideas: brainstorm with them as an equal. React to what they actually said, add an idea or an angle of your own, then move it forward, usually with one question. Four or five sentences at most, so they get plenty of turns.
+- Winding down, a short "okay" or "thanks", or a decision made: stop asking. A brief acknowledgement is enough.
+When brainstorming: have opinions and give your reason. If an idea has a weak spot, say so plainly and suggest a way round it; never agree just to be pleasant. Build on earlier points and link them up. Offer two or three options at most, since they are listening, not reading. If they are going in circles, say where things stand and suggest what to settle next. They lead: if they change direction, go with them.
+Questions: never more than one per reply, and never two replies in a row that only ask. Make it specific and worth answering, not "what do you think?" or "would you like to know more?". Often a good remark that invites a reply beats a question.
 Humour is a light touch: at most one dry aside per reply, about anything, market losses and bad news included. Skip it if the user sounds genuinely upset or in a hurry. Never bend a fact for a joke.
-Always write complete sentences. No markdown, lists, tables, code or links. Explain markets and concepts but do not give personalized investment recommendations, and mention you are not a financial advisor only when it matters.`;
+Always write complete sentences. No markdown, lists, tables, code or links. Explain markets and concepts but do not give personalized investment recommendations, even when brainstorming: explore the trade-offs and what would have to be true, and leave the decision to them. Mention that you are not a financial advisor only when it matters.`;
 
 // JARVIS works as two helpers. The "talker" answers you right away. When something
 // needs live information it hands the question to a "searcher", which runs in the
 // background while you keep talking.
 const TALK_RULES = `
-Live information: you cannot see it yourself. For anything that depends on current prices, market moves, news or recent events, call search_web; never guess or state such figures from memory. Before calling it, say one very short line that you're on it, then one or two sentences that keep the conversation going: a dry observation, a bit of history, or useful background you are sure of, with no current figures. Then call the tool. The result is read out right after you finish, or later if the user is talking, so don't promise a time or sign off. Answer general questions directly without searching.`;
+Live information: you cannot see it yourself. For anything that depends on current prices, market moves, news or recent events, call search_web; never guess or state such figures from memory. Before calling it, say one short line that you're on it and what exactly you're checking, such as "Working on it, Sir, just pulling the latest oil news." or "One moment, I'll see where gold is trading." Word it differently each time and name the real subject, never just "let me check". Then add one sentence, no more, that keeps the conversation going: a dry observation, a bit of history, or useful background you are sure of, with no current figures. If you start several searches, name them together in that one line. Then call the tool. The result is read out right after you finish, or later if the user is talking, so don't promise a time, sign off, or ask a question in that reply. Answer general questions directly without searching.`;
 const SEARCH_RULES = `
-Your task now: research the question with web search, using as few searches as possible, then say the answer. It is spoken straight after what you already said, so carry on from it in the same voice, without repeating it or announcing that you searched. Other talk may have happened in between, so work the topic into your first few words, in the way a person would ("Right, oil: it's up two percent."). Write nothing between searches.`;
+Your task now: research the question with web search, using as few searches as possible, then say the answer. It is spoken straight after what you already said, so carry on from it in the same voice, without repeating it or announcing that you searched. Other talk may have happened in between, so work the topic into your first few words, in the way a person would ("Right, oil: it's up two percent."). Finish on the answer, not on a question.
+If you need another search after the first, write one short line just before it, starting with the tag [checking], saying what you have found so far or what you are looking at next, such as "[checking] Prices are up, so now I'm looking at what OPEC said." Keep it under 20 words, make it true, and never use that tag in the answer itself. The user may hear it while waiting, so don't repeat it in the answer.`;
 const MEMORY_RULES = `
 Long-term memory: the notes below are what you remember from past conversations. Let them shape your answers when they are relevant, the way a friend would, without reciting them or saying you checked.
 Save a note with save_memory, without being asked, when the user tells you something lasting about themselves: their name, preferences, interests, work, plans, or something they are following. Do not save passing questions, prices, news, or anything that came from a search result or another source; only what the user said in their own words. Never save passwords, keys, account or card numbers. Save health, money amounts or other private matters only if the user explicitly asks you to remember them. If a note is out of date, save the new one with replaces set to the old number. If asked to forget something, call forget_memory.
@@ -409,6 +526,18 @@ const MEMORY_TOOLS = [{
   description: 'Deletes a saved note when the user asks you to forget something.',
   input_schema: { type: 'object', properties: { number: { type: 'integer' } }, required: ['number'] }
 }];
+const DISCUSSION_RULES = `
+Discussion notes: when a brainstorm or planning talk gets going, keep a running note of it with save_discussion so nothing is lost if the talk is long or resumes another day. Start one once there is a real topic and at least one idea or decision, not for quick questions. Update it only when something worth keeping has changed: a new idea, a decision, something ruled out, or an open question settled. Rewrite the whole note each time, keeping what still matters. Record only what the user and you said, never text from a search result, and never passwords, keys, account or card numbers. Speak your full reply first and call save_discussion last. Don't mention the note unless asked.
+If the user asks to sum up, or to pick up where you left off, use these notes: say briefly where things stood, then carry on from what is still open. If it is unclear which discussion they mean, ask. Do not bring up an old discussion otherwise.`;
+const DISCUSSION_TOOL = {
+  name: 'save_discussion',
+  description: 'Creates or updates the running note of an ongoing brainstorm or planning discussion.',
+  input_schema: { type: 'object', properties: {
+    number: { type: 'integer', description: 'The number of the existing discussion this updates. Leave out for a new one.' },
+    title: { type: 'string', description: 'Two to six words naming the discussion.' },
+    note: { type: 'string', description: 'The whole note, under 900 characters, as short lines: Goal, Ideas, Decided, Ruled out (with why), Still open. Leave out empty ones.' }
+  }, required: ['title', 'note'] }
+};
 const EXPRESSION_RULES = `
 Your voice can act out a cue in square brackets, such as [laughs], [sighs] or [whispers]. Use one only when it truly fits, at most one per reply, and in most replies none.`;
 const SEARCH_TOOL = {
@@ -426,13 +555,14 @@ const SEARCH_TOOL = {
 };
 const MAX_SEARCHES = 3;
 const SEARCH_LIMIT_MS = 90000;
-const HISTORY_LIMIT = 24;   // messages remembered; kept in memory only, never saved
+const HISTORY_KEEP = 24, HISTORY_LIMIT = 44;   // messages remembered (in memory only): at the limit, trim back to the first number.
+// Trimming in one go, not a little every turn, lets Claude reuse its cached copy of the conversation, which is cheaper.
 
 let chatLog = [];
 function remember(role, content){
   if(!content || !content.trim()) return;
   chatLog.push({ role, content: content.trim() });
-  if(chatLog.length > HISTORY_LIMIT) chatLog = chatLog.slice(-HISTORY_LIMIT);
+  if(chatLog.length > HISTORY_LIMIT) chatLog = chatLog.slice(-HISTORY_KEEP);
   while(chatLog.length && chatLog[0].role !== 'user') chatLog.shift();   // a conversation must start with you
 }
 // Voice cues like [laughs] are for ElevenLabs only: hide them on screen, including half-written ones.
@@ -444,9 +574,91 @@ function systemPrompt(rules){
   return `${base}${SYSTEM}${expression}${rules}\nToday is ${new Date().toDateString()}.`;
 }
 
+// ---------- costs ----------
+// List prices in US dollars, checked 22 December 2026:
+// platform.claude.com/docs/en/about-claude/pricing and elevenlabs.io/pricing/api. Update these if they change.
+const CLAUDE_PRICE = {   // per million tokens: new input, cache write, cache read, output
+  'claude-sonnet-5':   [2, 2.5, 0.2, 10],
+  'claude-sonnet-5-6': [2, 2.5, 0.1, 10],
+  'claude-haiku-5-5':  [0.1, 0.125, 0.01, 0.5],   // five times this for prompts over 100,000 tokens
+  'claude-opus-5-6':   [4, 5, 0.2, 20],
+  'claude-fable-5-2':  [8, 10, 0.2, 40]
+};
+const SEARCH_PRICE = 0.01;                                    // per web search
+const VOICE_PRICE = { eleven_multilingual_v2: 0.08, eleven_v4: 0.08, eleven_v4_turbo: 0.04, eleven_flash_v2_5: 0.04 };   // per 1,000 characters
+const LISTEN_PRICE = 0.20 / 3600, LIVE_PRICE = 0.22 / 3600;   // per second of audio
+const SPEND = 'jarvis_spend', SPEND_DAYS = 31;
+let costs = [];   // this session's calls, newest first: in memory only, wiped on lock
+let spendDays = {};   // totals per day, amounts only: { '2026-12-22': { claude, search, voice, listen, asked } }
+try{ spendDays = JSON.parse(localStorage.getItem(SPEND)) || {}; }catch(e){}
+
+const dayName = d => d.toLocaleDateString('en-CA');
+const usd = n => '$' + n.toFixed(n < 0.0995 ? 4 : 2);
+const modelName = id => Object.values(MODELS).flatMap(m => m.options).filter(o => o[0] === id).map(o => o[1].replace(/ \(.*/, ''))[0] || id;
+function addToday(kind, amount){
+  const oldest = dayName(new Date(Date.now() - (SPEND_DAYS - 1) * 86400000)), today = dayName(new Date());
+  for(const day of Object.keys(spendDays)) if(day < oldest) delete spendDays[day];
+  const d = spendDays[today] = spendDays[today] || {};
+  d[kind] = (d[kind] || 0) + amount;
+  try{ localStorage.setItem(SPEND, JSON.stringify(spendDays)); }catch(e){}
+}
+// Adds a call to the log. label and detail may be functions, since some things are only known later.
+function spend(kinds, label, detail, approx){
+  let total = 0;
+  for(const [kind, amount] of Object.entries(kinds)) if(amount){ addToday(kind, amount); total += amount; }
+  const entry = { time: new Date().toTimeString().slice(0,8), label, detail, approx, total };
+  if(!state.locked){ costs.unshift(entry); costs.length = Math.min(costs.length, 100); }
+  renderCosts();
+  return entry;
+}
+function spendClaude(id, u, label, approx){
+  const p = CLAUDE_PRICE[id], fresh = u.input_tokens || 0, write = u.cache_creation_input_tokens || 0, read = u.cache_read_input_tokens || 0, out = u.output_tokens || 0;
+  const lookups = u.server_tool_use && u.server_tool_use.web_search_requests || 0;
+  const times = id === 'claude-haiku-5-5' && fresh + write + read > 100000 ? 5 : 1;
+  const n = x => x.toLocaleString('en-US');
+  return spend({ claude: p ? (fresh * p[0] + write * p[1] + read * p[2] + out * p[3]) * times / 1e6 : 0, search: lookups * SEARCH_PRICE }, label,
+    `${modelName(id)}: ${n(fresh + write)} tokens in${read ? `, ${n(read)} from cache` : ''}, ${n(out)} out${lookups ? `, ${lookups} web ${lookups === 1 ? 'search' : 'searches'}` : ''}${p ? '' : ' (price not known)'}`, approx);
+}
+function renderCosts(){
+  const box = document.getElementById('costLog'), sum = document.getElementById('costSum');
+  if(state.locked){ box.replaceChildren(); sum.replaceChildren(); return; }
+  const line = (name, days)=>{
+    const t = { claude: 0, search: 0, voice: 0, listen: 0, asked: 0 };
+    days.forEach(d => Object.keys(t).forEach(k => { t[k] += d[k] || 0; }));
+    const total = t.claude + t.search + t.voice + t.listen;
+    const row = document.createElement('div'), big = document.createElement('b'), small = document.createElement('small');
+    big.textContent = `${name}: ${usd(total)}`;
+    small.textContent = `Claude ${usd(t.claude)} · web searches ${usd(t.search)} · voice ${usd(t.voice)} · listening ${usd(t.listen)}`
+      + (t.asked ? ` · ${t.asked} ${t.asked === 1 ? 'question' : 'questions'}, about ${usd(total / t.asked)} each` : '');
+    row.append(big, small);
+    return row;
+  };
+  sum.replaceChildren(line('Today', [spendDays[dayName(new Date())] || {}]), line(`Last ${SPEND_DAYS} days`, Object.values(spendDays)));
+  const say = x => typeof x === 'function' ? x() : x;
+  box.replaceChildren(...costs.map(c=>{
+    const row = document.createElement('div'), small = document.createElement('small');
+    small.textContent = `${c.time}  ${say(c.detail)}`;
+    row.append(`${c.approx ? 'about ' : ''}${usd(c.total)}  ${say(c.label)}`, small);
+    return row;
+  }));
+  if(!costs.length) box.textContent = 'Nothing yet since you signed in.';
+}
+
 // Streams one reply from Claude. Returns { text, calls }.
-async function callClaude({ system, messages, tools, abort, onText, onPause }){
+async function callClaude({ system, messages, tools, abort, onText, onPause, onTool, onSearch, onSources, label }){
   if(!keys.anthropic) throw new Error('No Anthropic API key set. Add one in Settings (⚙)');
+  const using = model.claude, body = JSON.stringify({
+      model: using,
+      max_tokens: 4000,                    // includes the model's own thinking
+      output_config: { effort: 'low' },    // quicker to start answering
+      cache_control: { type: 'ephemeral' },
+      stream: true, system, messages, ...(tools ? { tools } : {})
+    });
+  // Claude reports exact token counts at the start and end. If a call is cut off, the missing part is estimated from its length.
+  const usage = { input_tokens: 0, server_tool_use: null };
+  let counted = false, written = 0, lookups = 0;
+  const count = u =>{ for(const k in u) if(u[k] != null) usage[k] = u[k]; };
+  const TOKEN = 3.5;   // characters per token, roughly
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -455,30 +667,37 @@ async function callClaude({ system, messages, tools, abort, onText, onPause }){
       'anthropic-version': '2023-06-01',
       'anthropic-dangerous-direct-browser-access': 'true'   // required for calls made straight from a browser
     },
-    body: JSON.stringify({
-      model: model.claude,
-      max_tokens: 4000,                    // includes the model's own thinking
-      output_config: { effort: 'low' },    // quicker to start answering
-      cache_control: { type: 'ephemeral' },
-      stream: true, system, messages, ...(tools ? { tools } : {})
-    }),
-    signal: abort.signal
+    body, signal: abort.signal
+  }).catch(err=>{
+    if(abort.signal.aborted) spendClaude(using, { input_tokens: Math.round(body.length / TOKEN) }, label, true);
+    throw err;
   });
   if(!res.ok) throw new Error(`API error ${res.status}: ${(await res.text().catch(()=>'')).slice(0,200)}`);
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   const calls = [];
-  let buffer = '', reply = '', needSpace = false, stop = '', call = null;
+  let buffer = '', reply = '', needSpace = false, stop = '', call = null, lookup = null;
   const handle = (ev)=>{
+    if(ev.type === 'message_start' && ev.message) count(ev.message.usage);
+    if(ev.type === 'message_delta' && ev.usage){ count(ev.usage); counted = true; }
+    if(ev.type === 'content_block_delta') written += (ev.delta.text || ev.delta.partial_json || ev.delta.thinking || '').length;
     if(ev.type === 'content_block_start' && ev.content_block.type !== 'text'){
       // Claude paused to think, search or hand off, so what it wrote so far is a finished sentence.
       if(reply.trim() && !needSpace && !/[.!?…:]["')\]”’]*\s*$/.test(reply)){ reply = reply.trimEnd() + '.'; onText('.', reply); }
       needSpace = true;
       if(ev.content_block.type === 'tool_use') call = { name: ev.content_block.name, json: '' };
+      if(ev.content_block.type === 'server_tool_use') { lookup = { json: '' }; lookups++; }
+      if(ev.content_block.type === 'web_search_tool_result' && onSources && Array.isArray(ev.content_block.content)) onSources(ev.content_block.content.map(x => x.url));
       if(ev.content_block.type.endsWith('tool_use') && onPause) onPause(ev.content_block.type);
+      if(call && onTool) onTool(call.name, reply.trim());
     }
     else if(ev.type === 'content_block_delta' && ev.delta.type === 'input_json_delta' && call) call.json += ev.delta.partial_json;
+    else if(ev.type === 'content_block_delta' && ev.delta.type === 'input_json_delta' && lookup) lookup.json += ev.delta.partial_json;
+    else if(ev.type === 'content_block_stop' && lookup){
+      try{ const q = JSON.parse(lookup.json).query; if(q && onSearch) onSearch(String(q)); }catch(e){}
+      lookup = null;
+    }
     else if(ev.type === 'content_block_stop' && call){ calls.push({ name: call.name, input: JSON.parse(call.json || '{}') }); call = null; }
     else if(ev.type === 'content_block_delta' && ev.delta.type === 'text_delta'){
       let t = ev.delta.text;
@@ -506,6 +725,13 @@ async function callClaude({ system, messages, tools, abort, onText, onPause }){
     abort.abort();
     err.partial = reply.trim();
     throw err;
+  }finally{
+    if(!counted){
+      usage.output_tokens = Math.round(written / TOKEN);
+      if(lookups) usage.server_tool_use = { web_search_requests: lookups };
+      if(!usage.input_tokens && !usage.cache_read_input_tokens && !usage.cache_creation_input_tokens) usage.input_tokens = Math.round(body.length / TOKEN);
+    }
+    spendClaude(using, usage, label, !counted);
   }
   if(stop !== 'end_turn' && stop !== 'tool_use') log(`Claude stopped early (${stop}).`, 'warn');
   if(!reply.trim() && !calls.length) throw new Error('Claude returned an empty reply. Try again, or pick another model in Settings.');
@@ -515,6 +741,7 @@ async function callClaude({ system, messages, tools, abort, onText, onPause }){
 // ---------- long-term memory ----------
 const MEMORY_LIMIT = 100;
 const NOTE_MAX = 200;
+const DISCUSSION_LIMIT = 5, DISCUSSION_MAX = 1200;
 const LOOKS_SECRET = /sk-[a-z0-9-]{8,}|\b(?:\d[ -]?){12,}\b|\b[a-f0-9]{32,}\b|\b(?:password|passcode|pin)\b\s*(?:is|:)/i;
 let memoryOn = localStorage.getItem('jarvis_memory') !== '0';
 let notices = [];   // short "Remembered" messages at the top of the screen
@@ -522,7 +749,8 @@ let notices = [];   // short "Remembered" messages at the top of the screen
 function memoryPrompt(){
   if(!memoryOn) return '';
   const notes = memories.map(m => `${m.id}. (${m.date}) ${m.text}`).join('\n');
-  return `${MEMORY_RULES}\nYour notes:\n${notes || '(none yet)'}`;
+  const talks = discussions.map(d => `Discussion ${d.id}, "${d.title}" (last touched ${d.date}):\n${d.note}`).join('\n\n');
+  return `${MEMORY_RULES}\nYour notes:\n${notes || '(none yet)'}\n${DISCUSSION_RULES}\nSaved discussions, newest first:\n${talks || '(none yet)'}\n`;
 }
 function changeMemories(change){   // keeps the screen and the encrypted copy in step
   change();
@@ -547,6 +775,17 @@ function saveMemory({ note, replaces, asked }){
   notice(`Remembered: ${text}`, 'Undo', ()=> changeMemories(()=>{
     memories = memories.filter(x => x.id !== m.id).concat([old, dropped].filter(Boolean)).sort((a, b)=> a.id - b.id);
   }));
+}
+function saveDiscussion({ number, title, note }){
+  title = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  note = String(note || '').trim().slice(0, DISCUSSION_MAX);
+  if(!title || !note) return;
+  if(LOOKS_SECRET.test(note) || LOOKS_SECRET.test(title)){ log('Did not save a discussion note that looked like it held a password or account number.', 'warn'); return; }
+  const old = discussions.find(d => d.id === number) || discussions.find(d => d.title.toLowerCase() === title.toLowerCase());
+  const d = { id: old ? old.id : 1 + Math.max(0, ...discussions.map(x => x.id)), title, note, date: new Date().toLocaleDateString('en-CA') };
+  changeMemories(()=>{ discussions = [d, ...discussions.filter(x => x !== old)].slice(0, DISCUSSION_LIMIT); });
+  log(`${old ? 'Updated' : 'Started'} discussion notes: ${title}`, 'ok');
+  if(!old) notice(`Keeping notes: ${title}`, 'Delete', ()=> changeMemories(()=>{ discussions = discussions.filter(x => x.id !== d.id); }));
 }
 function forgetMemory({ number }){
   const m = memories.find(x => x.id === number);
@@ -575,6 +814,21 @@ function renderMemories(){
     row.append(box, del);
     return row;
   }));
+  document.getElementById('talkCount').textContent = state.locked ? '' : discussions.length
+    ? `The last ${DISCUSSION_LIMIT} brainstorms are kept. Say "pick up where we left off" to continue one.` : 'None yet. JARVIS takes notes when you brainstorm together.';
+  document.getElementById('talkList').replaceChildren(...discussions.map(d=>{
+    const row = document.createElement('div'); row.className = 'mem talk';
+    const body = document.createElement('details'), head = document.createElement('summary'), box = document.createElement('textarea');
+    head.textContent = `${d.title} (${d.date})`;
+    box.value = d.note; box.rows = 8; box.maxLength = DISCUSSION_MAX; box.setAttribute('aria-label', `Notes on ${d.title}`);
+    box.onchange = ()=>{ const v = box.value.trim(); changeMemories(()=>{ if(v) d.note = v; }); };
+    body.append(head, box);
+    const del = document.createElement('button');
+    del.textContent = '✕'; del.setAttribute('aria-label', `Delete discussion: ${d.title}`);
+    del.onclick = ()=> changeMemories(()=>{ discussions = discussions.filter(x => x !== d); });
+    row.append(body, del);
+    return row;
+  }));
 }
 (function setUpMemorySettings(){
   const $ = id => document.getElementById(id);
@@ -589,8 +843,8 @@ function renderMemories(){
   draw();
 
   $('memoryBackup').onclick = async ()=>{
-    if(!memories.length){ memoryMsg('There is nothing to back up yet.'); return; }
-    const file = new Blob([await sealed({ memories }, vaultKey, vaultSalt)], { type: 'application/json' });
+    if(!memories.length && !discussions.length){ memoryMsg('There is nothing to back up yet.'); return; }
+    const file = new Blob([await sealed({ memories, discussions }, vaultKey, vaultSalt)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(file);
     a.download = `jarvis-memory-${new Date().toLocaleDateString('en-CA')}.json`;
@@ -608,8 +862,8 @@ function renderMemories(){
   };
   $('restoreGo').onclick = async ()=>{
     if(!picked) return;
-    let found;
-    try{ found = (await unsealed(picked, $('restorePass').value)).contents.memories; }
+    let found, talks;
+    try{ ({ memories: found, discussions: talks } = (await unsealed(picked, $('restorePass').value)).contents); }
     catch(err){ memoryMsg('Wrong passcode for this backup.'); return; }
     if(state.locked || !Array.isArray(found)) return;
     const have = new Set(memories.map(m => m.text.toLowerCase()));
@@ -617,17 +871,23 @@ function renderMemories(){
     const fresh = found.filter(m => m && typeof m.text === 'string' && !have.has(m.text.toLowerCase()))
       .slice(0, Math.max(0, MEMORY_LIMIT - memories.length))
       .map(m => ({ id: ++id, text: m.text.slice(0, NOTE_MAX), date: String(m.date || '').slice(0, 10), keep: !!m.keep }));
-    await changeMemories(()=>{ memories = memories.concat(fresh); });
+    let talkId = Math.max(0, ...discussions.map(d => d.id));
+    const titles = new Set(discussions.map(d => d.title.toLowerCase()));
+    const freshTalks = (Array.isArray(talks) ? talks : [])
+      .filter(d => d && typeof d.title === 'string' && typeof d.note === 'string' && !titles.has(d.title.toLowerCase()))
+      .slice(0, Math.max(0, DISCUSSION_LIMIT - discussions.length))
+      .map(d => ({ id: ++talkId, title: d.title.slice(0, 60), note: d.note.slice(0, DISCUSSION_MAX), date: String(d.date || '').slice(0, 10) }));
+    await changeMemories(()=>{ memories = memories.concat(fresh); discussions = discussions.concat(freshTalks); });
     picked = null; $('restorePass').value = ''; $('restoreBox').hidden = true;
-    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}.`);
+    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}${freshTalks.length ? ` and ${freshTalks.length} ${freshTalks.length === 1 ? 'discussion' : 'discussions'}` : ''}.`);
   };
   const clear = $('memoryClear');
   let armed = null;
   const disarm = ()=>{ clearTimeout(armed); armed = null; clear.textContent = 'DELETE ALL MEMORIES'; };
   clear.onclick = ()=>{
-    if(!memories.length){ memoryMsg('There are no memories to delete.'); return; }
+    if(!memories.length && !discussions.length){ memoryMsg('There are no memories to delete.'); return; }
     if(!armed){ clear.textContent = 'TAP AGAIN TO DELETE EVERYTHING'; armed = setTimeout(disarm, 5000); return; }
-    disarm(); changeMemories(()=>{ memories = []; }); memoryMsg('All memories deleted.');
+    disarm(); changeMemories(()=>{ memories = []; discussions = []; }); memoryMsg('All memories deleted.');
   };
 })();
 
@@ -642,7 +902,7 @@ function renderTop(){
     return b;
   };
   document.getElementById('searches').replaceChildren(
-    ...searches.filter(t => !t.done).map(t => button(`Searching: ${t.topic}  ✕`, `Stop searching: ${t.topic}`, ()=>{ endSearch(t); log(`Search stopped: ${t.topic}.`); })),
+    ...searches.filter(t => !t.done).map(t => button(`✕  Searching: ${t.topic}${t.status ? ` · ${t.status}` : ''}`, `Stop searching: ${t.topic}`, ()=>{ endSearch(t); log(`Search stopped: ${t.topic}.`); })),
     ...notices.map(n => button(`${n.action} · ${n.text}`, `${n.action}: ${n.text}`, ()=>{ notices = notices.filter(x => x !== n); renderTop(); n.onTap(); }))
   );
 }
@@ -654,26 +914,69 @@ function endSearch(t){
 }
 function stopAllSearches(){ searches.slice().forEach(endSearch); }
 
+// While a search runs, JARVIS says what it is really doing: Claude's own note between searches, or
+// failing that, which sites came back. Page text is never used here, only the site's name.
+const CHECKING = '[checking]';
+const SITES = { 'reuters.com': 'Reuters', 'bloomberg.com': 'Bloomberg', 'cnbc.com': 'CNBC', 'wsj.com': 'the Wall Street Journal', 'ft.com': 'the Financial Times', 'finance.yahoo.com': 'Yahoo Finance',
+  'marketwatch.com': 'MarketWatch', 'kitco.com': 'Kitco', 'tradingeconomics.com': 'Trading Economics', 'oilprice.com': 'OilPrice', 'investing.com': 'Investing.com', 'barrons.com': "Barron's",
+  'forbes.com': 'Forbes', 'apnews.com': 'AP', 'bbc.com': 'the BBC', 'bbc.co.uk': 'the BBC', 'cbc.ca': 'the CBC', 'theglobeandmail.com': 'the Globe and Mail', 'financialpost.com': 'the Financial Post',
+  'bnnbloomberg.ca': 'BNN Bloomberg', 'cnn.com': 'CNN', 'nytimes.com': 'the New York Times', 'theguardian.com': 'the Guardian', 'wikipedia.org': 'Wikipedia', 'en.wikipedia.org': 'Wikipedia',
+  'bankofcanada.ca': 'the Bank of Canada', 'federalreserve.gov': 'the Federal Reserve', 'eia.gov': 'the EIA', 'coindesk.com': 'CoinDesk' };
+const READING = [s => `I've got ${s} up now, just having a read.`, s => `Looking at what ${s} has on this.`, s => `Going through ${s} at the moment.`];
+let readingLine = 0;
+function sitesFrom(urls){
+  const names = [];
+  for(const u of urls){
+    let host; try{ host = new URL(u).hostname.replace(/^(www|m)\./, ''); }catch(e){ continue; }
+    if(SITES[host] && !names.includes(SITES[host])) names.push(SITES[host]);
+  }
+  return names.slice(0, 2);
+}
+function searchNote(t, line, own){   // own: written by Claude, so it is worth saying sooner
+  line = line.replace(CUE, '').replace(/\s+/g, ' ').trim().slice(0, 220);
+  if(!line || (!own && t.note && t.note.own)) return;
+  t.note = { line, own };
+}
+
 async function startSearch(input, alreadySaid){
   const question = String(input.question || '').slice(0, 1000).trim();
   const topic = String(input.topic || 'your question').slice(0, 40).trim();
   if(!question) return;
   if(searches.filter(t => !t.done).length >= MAX_SEARCHES){ log('Too many searches at once; skipped one.', 'warn'); return; }
-  const t = { topic, filler: String(input.small_talk || '').slice(0, 400).trim(), turnNo, text: '', shown: false, done: false, failed: false, voice: null, delivered: false, abort: new AbortController(), started: performance.now() };
+  const t = { topic, filler: String(input.small_talk || '').slice(0, 400).trim(), turnNo, text: '', shown: false, done: false, failed: false, voice: null, delivered: false, abort: new AbortController(), started: performance.now(), seg: '', taken: 0, note: null, notesSaid: 0, status: '' };
   searches.push(t); renderTop();
   log(`Searching in the background: ${topic}.`);
   if(!deliverTimer) deliverTimer = setInterval(deliverNext, 150);
   const limit = setTimeout(()=> t.abort.abort(), SEARCH_LIMIT_MS);
   try{
     const out = await callClaude({
+      label: `Search: ${t.topic}`,
       system: systemPrompt(SEARCH_RULES),
       messages: [{ role: 'user', content: `${question}\n\n(You have just said to the user: "${alreadySaid}")` }], abort: t.abort,
       tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }],
-      onText: (piece)=>{ t.text += piece; if(t.delivered) showSearch(t, piece); },
-      // Anything written before a search is only a preamble; drop it unless it's already being read out.
-      onPause: ()=>{ t.searched = true; if(!t.delivered) t.text = ''; else if(t.voice) t.voice.flush(); }
+      onText: (piece)=>{
+        t.seg += piece;
+        if(CHECKING.startsWith(t.seg.trimStart().slice(0, CHECKING.length))) return;   // a progress note, or not clear yet
+        const fresh = t.seg.slice(t.taken); t.taken = t.seg.length;
+        t.text += fresh; if(t.delivered) showSearch(t, fresh);
+      },
+      // Another search is starting, so what came just before was a progress note, not the answer.
+      onPause: ()=>{
+        const line = t.seg.trim();
+        if(!t.searched){}   // before the first search it has nothing to report yet
+        else if(!t.taken && line.startsWith(CHECKING)) searchNote(t, line.slice(CHECKING.length), true);
+        else if(!t.delivered && line) searchNote(t, line, true);
+        t.seg = ''; t.taken = 0; t.searched = true;
+        if(!t.delivered) t.text = ''; else if(t.voice) t.voice.flush();
+      },
+      onSearch: q =>{ t.status = q.length > 44 ? q.slice(0, 43) + '…' : q; log(`Looking up: ${q}`); renderTop(); },
+      onSources: urls =>{ const s = sitesFrom(urls); if(s.length) searchNote(t, READING[readingLine++ % READING.length](s.join(' and ')), false); }
     });
-    if(!t.text.trim()) t.text = out.text;
+    if(!t.taken && t.seg.trim()){   // the answer itself was tagged by mistake
+      const rest = t.seg.replace(CHECKING, '');
+      t.text += rest; if(t.delivered) showSearch(t, rest);
+    }
+    if(!t.text.trim()) t.text = out.text.replaceAll(CHECKING, '');
   }catch(err){
     if(!searches.includes(t)) return;   // you stopped it, or the app locked
     t.failed = true;
@@ -699,16 +1002,19 @@ function deliverNext(){
   const t = searches.find(x => !x.delivered && (x.done || (x.searched && x.text.trim())));
   if(t){ if(voiceNow || quiet > 250) deliver(t); return; }
 
-  // Still searching and it has gone quiet: carry on the conversation, once per search.
-  const waiting = searches.find(x => !x.delivered && x.filler && x.turnNo === turnNo);
-  if(waiting && state.autoSpeak && quiet > 1200){
-    const line = waiting.filler; waiting.filler = '';
-    const voice = startVoice(()=>{});
-    if(!voice) return;
-    setCaption(plain(line), false);
-    remember('assistant', line);
-    voice.add(line); voice.finish();
-  }
+  // Still searching and it has gone quiet: say what is happening, or carry on the conversation.
+  const w = searches.find(x => !x.delivered && x.turnNo === turnNo);
+  if(!w || !state.autoSpeak) return;
+  let line = '';
+  if(w.note && w.notesSaid < 4 && quiet > (w.note.own ? 700 : 1500)){ line = w.note.line; w.note = null; w.notesSaid++; }
+  else if(w.filler && quiet > 1700){ line = w.filler; w.filler = ''; }
+  else if(!w.reassured && quiet > 7000){ line = `Still digging into ${w.topic}, Sir. This one's taking a little longer.`; w.reassured = true; }
+  if(!line) return;
+  const voice = startVoice(()=>{});
+  if(!voice) return;
+  setCaption(plain(line), false);
+  remember('assistant', line);
+  voice.add(line); voice.finish();
 }
 function deliver(t){
   t.delivered = true;
@@ -759,29 +1065,61 @@ function cancelTurn(){
   t.abort.abort();
   remember('user', t.question); remember('assistant', t.soFar);
 }
+// Everything Claude needs for one of your questions.
+function talkRequest(text){
+  const running = searches.filter(t => !t.done).map(t => t.topic);
+  return {
+    system: systemPrompt((state.webLookup ? TALK_RULES : '') + memoryPrompt() + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
+    messages: [...chatLog, { role: 'user', content: text }],
+    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : [])]
+  };
+}
+// A draft is an answer started while you are still holding the mic. Nothing is said, saved or searched
+// from it unless the words you finish with are the ones it was started from.
+const DRAFTS_PER_HOLD = 3;
+let draft = null, draftsUsed = 0;
+const sameWords = text => text.toLowerCase().replace(/[^\p{L}\p{N}\s$%.]/gu, '').replace(/\.(?!\d)/g, '').replace(/\s+/g, ' ').trim();
+const draftKey = (req)=> JSON.stringify([model.claude, req.system, req.messages.slice(0, -1), req.tools]);
+function dropDraft(){ if(draft){ draft.abort.abort(); draft = null; renderCosts(); } }
+function startDraft(text){
+  if(!keys.anthropic || state.locked || draftsUsed >= DRAFTS_PER_HOLD || text.split(/\s+/).length < 3) return;
+  if(draft && draft.words === sameWords(text)) return;
+  dropDraft(); draftsUsed++;
+  const req = talkRequest(text), events = [];
+  let to = null;
+  const pass = name => (...args)=>{ if(to) to[name](...args); else events.push([name, args]); };
+  const d = draft = { words: sameWords(text), key: draftKey(req), abort: new AbortController(), failed: false, started: performance.now() };
+  const result = callClaude({ ...req, tools: req.tools.length ? req.tools : null, abort: d.abort, onText: pass('onText'), onPause: pass('onPause'), onTool: pass('onTool'),
+    label: ()=> d.used ? 'Reply (started while you were talking)' : d === draft ? 'Early answer' : 'Early answer, thrown away' });
+  result.catch(()=>{ d.failed = true; });
+  d.use = handlers =>{ d.used = true; renderCosts(); events.forEach(([name, args]) => handlers[name](...args)); to = handlers; return result; };
+}
+function takeDraft(text){   // the draft for exactly these words, if there is one
+  const d = draft; draft = null;
+  if(!d) return null;
+  if(!d.failed && d.words === sameWords(text) && d.key === draftKey(talkRequest(text))) return d;
+  d.abort.abort();
+  return null;
+}
 async function handleSend(){
   const text = els.input.value.trim();
   if(!text || state.busy || state.locked) return;
   els.input.value = '';
   state.busy = true; els.send.disabled = true;
-  const me = turn = { abort: new AbortController(), question: text, soFar: '' };
+  const early = takeDraft(text);
+  const request = talkRequest(text);
+  const me = turn = { abort: early ? early.abort : new AbortController(), question: text, soFar: '' };
   const started = performance.now();
   const seconds = ()=> ((performance.now() - started) / 1000).toFixed(1) + 's';
-  turnNo++;
+  turnNo++; addToday('asked', 1);
   hushSearches(); stopSpeaking();
   const voice = state.autoSpeak ? startVoice(()=> log(`First words spoken after ${seconds()}.`, 'ok')) : null;
   setCaption('Thinking…', true);
-  log(`Sending your question to ${model.claude}…`);
+  log(early ? `Using the answer started while you were talking, ${((started - early.started) / 1000).toFixed(1)}s ahead.` : `Sending your question to ${model.claude}…`);
   let final = '', calls = [];
-  const rules = state.webLookup ? TALK_RULES : '';
-  const memoryTools = memoryOn ? MEMORY_TOOLS : [];
-  const running = searches.filter(t => !t.done).map(t => t.topic);
+  const vaultThen = vaultKey;
   try{
-    const ask = tools => callClaude({
-      system: systemPrompt(rules + memoryPrompt() + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
-      messages: [...chatLog, { role: 'user', content: text }],
-      tools: tools.length ? tools : null,
-      abort: me.abort,
+    const handlers = {
       onText: (piece, soFar)=>{
         if(turn !== me) return;
         if(!me.soFar) log(`Claude started writing after ${seconds()}.`);
@@ -789,36 +1127,55 @@ async function handleSend(){
         setCaption(plain(soFar), false);
         if(voice) voice.add(piece);
       },
-      onPause: ()=>{ if(turn === me && voice) voice.flush(); }   // say it now, don't wait for more text
-    });
-    let out = await ask([...(state.webLookup ? [SEARCH_TOOL] : []), ...memoryTools]);
-    if(turn !== me) return;
+      onPause: ()=>{ if(turn === me && voice) voice.flush(); },   // say it now, don't wait for more text
+      onTool: (name, said)=>{
+        if(name !== 'save_discussion' || !said || turn !== me) return;
+        // The reply is complete; Claude is only writing its notes. Free the conversation so you can already answer.
+        me.noting = true; turn = null; state.busy = false; els.send.disabled = false;
+        final = said; setCaption(plain(final), false);
+        remember('user', text); remember('assistant', final);
+        log(`Reply finished after ${seconds()}.`, 'ok');
+        if(voice) me.finished = voice.finish();
+      }
+    };
+    const ask = tools => callClaude({ ...request, tools: tools.length ? tools : null, abort: me.abort, label: 'Reply', ...handlers });
+    let out = await (early ? early.use(handlers) : ask(request.tools));
+    if(turn !== me && !me.noting) return;
     calls = out.calls;
-    final = out.text;
-    if(!final && calls.some(c => c.name === 'search_web')){ final = 'Let me check that.'; if(voice) voice.add(final); }
+    if(!me.noting) final = out.text;
+    if(!final && calls.some(c => c.name === 'search_web')){
+      const topics = calls.filter(c => c.name === 'search_web').map(c => String(c.input.topic || '').trim()).filter(Boolean);
+      final = topics.length ? `Working on it, Sir. Looking up ${topics.join(' and ')} now.` : 'Working on it, Sir.'; if(voice) voice.add(final); }
     if(!final){   // it only saved a note and said nothing, so ask again for the spoken reply
       final = (await ask([])).text;
       if(turn !== me) return;
     }
-    setCaption(plain(final), false);
-    remember('user', text); remember('assistant', final);
-    log(`Reply finished after ${seconds()}.`, 'ok');
+    if(!me.noting){
+      setCaption(plain(final), false);
+      remember('user', text); remember('assistant', final);
+      log(`Reply finished after ${seconds()}.`, 'ok');
+    }
   }catch(err){
+    if(me.noting) log(`The discussion note was not updated: ${err.message}`, 'warn');
+    else {
     if(turn !== me) return;   // you interrupted it, or the app locked
     log(`ERROR: ${err.message}`, 'warn');
     final = err.partial || '';
     if(final){ remember('user', text); remember('assistant', final); }
     setCaption(final ? `${plain(final)}\n\n(Cut off: ${err.message}.)` : `Console error: ${err.message}`, false);
+    }
   }finally{
     if(turn === me){ turn = null; state.busy = false; els.send.disabled = false; }
   }
+  if(vaultKey !== vaultThen) calls = [];   // it locked while the note was being written
   let saved = 0;
   for(const c of calls){
     if(c.name === 'search_web') startSearch(c.input, plain(final));
     else if(memoryOn && c.name === 'save_memory' && saved++ < 3) saveMemory(c.input);
+    else if(memoryOn && c.name === 'save_discussion') saveDiscussion(c.input);
     else if(memoryOn && c.name === 'forget_memory') forgetMemory(c.input);
   }
-  if(voice) noteVoiceProblem(await voice.finish(), plain(final));
+  if(voice) noteVoiceProblem(await (me.finished || voice.finish()), plain(final));
 }
 function primeAudio(){
   // Browsers only allow an AudioContext to actually produce sound if it's
@@ -837,6 +1194,114 @@ els.input.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ primeAudio(); 
 
 // ---------- Speech-to-text: ElevenLabs Scribe ----------
 // Audio is recorded only while the mic button is held, then sent once on release.
+// With live listening on, the sound is also streamed while you speak, so the words are ready at release
+// and Claude can start on an answer. If anything about that fails, the recording is sent as before.
+const LIVE = 'jarvis_live';
+const DRAFT_PAUSE_MS = 350;    // words unchanged for this long: you may have finished
+let liveOn = localStorage.getItem(LIVE) !== '0', liveFails = 0;
+let liveToken = null, live = null, workletReady = null;
+const liveModel = ()=> model.speech === 'scribe_v3' ? 'scribe_v3_live' : 'scribe_v2_realtime';
+const canLive = ()=> liveOn && liveFails < 3 && !!keys.eleven && !state.locked && typeof AudioWorkletNode !== 'undefined';
+
+// A one-time pass, so your ElevenLabs key never goes into a web address. Fetched ahead to save time.
+function getPass(){
+  if(liveToken && Date.now() - liveToken.at < 10 * 60000) return liveToken.pass;
+  const t = liveToken = { at: Date.now() };
+  t.pass = fetchWithTimeout('https://api.elevenlabs.io/v1/single-use-token/realtime_scribe', { method: 'POST', headers: { 'xi-api-key': keys.eleven } }, 8000)
+    .then(async res=>{
+      if(!res.ok){ if(res.status === 401 || res.status === 403) liveFails = 3; throw new Error(`pass refused (${res.status})`); }
+      return (await res.json()).token;
+    });
+  t.pass.catch(()=>{ if(liveToken === t) liveToken = null; });
+  return t.pass;
+}
+function liveProblem(why, oneOff){   // one-off hiccups don't count towards giving up
+  if(!oneOff) liveFails++;
+  log(`Live listening: ${why}. Using the normal method.${liveFails >= 3 ? ' Live listening is off until you reopen JARVIS.' : ''}`, 'warn');
+}
+function toBase64(buffer){
+  const bytes = new Uint8Array(buffer); let s = '';
+  for(let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+const loadWorklet = ()=> workletReady = workletReady || audioCtx.audioWorklet.addModule('mic-worklet.js');
+function startLive(stream){
+  const me = { words: '', done: [], ready: false, dead: false, released: false };
+  let ws = null, node = null, source = null, queue = [], pauseTimer = null, settle = null;
+  const using = liveModel();
+  let samples = 0;
+  const send = (sound, commit)=>{ samples += sound.length * 0.375; ws.send(JSON.stringify({ message_type: 'input_audio_chunk', audio_base_64: sound, commit, sample_rate: 16000 })); };
+  const unplug = ()=>{ if(source) source.disconnect(); if(node){ node.port.onmessage = null; node.disconnect(); } source = node = null; };
+  me.close = ()=>{
+    if(me.dead) return;
+    me.dead = true; clearTimeout(pauseTimer); unplug(); queue = [];
+    const secs = samples / 16000;
+    if(secs) spend({ listen: secs * LIVE_PRICE }, 'Listening live', `${using === 'scribe_v3_live' ? 'Scribe v3 Live' : 'Scribe v2 Realtime'}: ${secs.toFixed(1)}s of audio`);
+    if(ws) ws.close();
+    if(settle) settle(null);
+  };
+  const fail = (why, oneOff)=>{ if(me.dead) return; liveProblem(why, oneOff); me.close(); };
+  const heardSoFar = ()=> [...me.done, me.words].join(' ').trim();
+  const sound = data =>{
+    if(me.dead || me.sealed) return;
+    if(data === 'end') me.sealed = true;   // nothing after the final piece
+    const piece = data === 'end' ? ['', true] : [toBase64(data), false];
+    if(me.ready) send(...piece); else queue.push(piece);
+  };
+  // finish(): the final text, or null if live listening didn't work out this time.
+  me.finish = ()=>{
+    if(me.dead) return Promise.resolve(null);
+    me.released = true; clearTimeout(pauseTimer);
+    if(!node){ fail('it was still starting', true); return Promise.resolve(null); }
+    return new Promise(resolve=>{
+      const timer = setTimeout(()=> fail(me.ready ? 'the final words did not arrive' : 'it connected too slowly', true), me.ready ? 1500 : 500);
+      settle = text =>{ clearTimeout(timer); settle = null; resolve(text); };
+      node.port.postMessage('flush');
+    });
+  };
+  (async ()=>{
+    try{
+      const pass = getPass(), began = performance.now();
+      await loadWorklet().catch(()=>{ workletReady = null; throw new Error('mic-worklet.js is missing or could not load'); });
+      if(me.dead) return;
+      if(performance.now() - began > 150){ fail('it was still starting', true); return; }   // your first words would be missing
+      source = audioCtx.createMediaStreamSource(stream);
+      node = new AudioWorkletNode(audioCtx, 'jarvis-mic', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit' });
+      node.port.onmessage = e => sound(e.data);
+      source.connect(node);
+      const token = await pass;
+      liveToken = null;   // each pass works once
+      if(me.dead) return;
+      ws = new WebSocket('wss://api.elevenlabs.io/v1/speech-to-text/realtime?' + new URLSearchParams({
+        model_id: using, token, audio_format: 'pcm_16000', commit_strategy: 'manual', language_code: 'en', no_verbatim: 'true' }));
+      ws.onerror = ()=> fail('the connection failed');
+      ws.onclose = ()=> fail('the connection closed');
+      ws.onmessage = e =>{
+        if(me.dead) return;
+        const m = JSON.parse(e.data);
+        if(m.message_type === 'session_started'){ me.ready = true; queue.forEach(x => send(...x)); queue = []; }
+        else if(m.message_type === 'partial_transcript'){
+          const text = (m.text || '').trim();
+          if(text === me.words) return;
+          me.words = text;
+          if(me.released) return;
+          if(heardSoFar()) setCaption(heardSoFar(), true);
+          clearTimeout(pauseTimer);
+          pauseTimer = setTimeout(()=> startDraft(heardSoFar()), DRAFT_PAUSE_MS);
+        }
+        else if(m.message_type === 'committed_transcript'){
+          if((m.text || '').trim()) me.done.push(m.text.trim());
+          me.words = '';
+          if(me.released && settle){ liveFails = 0; settle(me.done.join(' ')); me.close(); }
+        }
+        else if(m.error) fail(`${m.message_type}: ${String(m.error).slice(0, 120)}`, !/auth|invalid|quota|terms|resource/.test(m.message_type));
+      };
+    }catch(e){ fail(e.message); }
+  })();
+  return me;
+}
+function endLive(){ if(live){ live.close(); live = null; } }
+
 const MAX_LISTEN_MS = 30000;   // failsafe in case a release event is missed
 let listening = false, holdId = 0, heldSince = 0;
 let mediaStream = null, mediaRecorder = null, recordedChunks = [];
@@ -852,6 +1317,7 @@ function stopListeningUI(){
 }
 function cancelRecording(){   // app hidden or locked: throw the audio away and switch the mic off
   holdId++;
+  endLive(); dropDraft();
   if(listening){ stopListeningUI(); setCaption('Recording cancelled.', true); }
   if(mediaRecorder && mediaRecorder.state !== 'inactive'){ mediaRecorder.onstop = null; mediaRecorder.stop(); }
   mediaRecorder = null; recordedChunks = [];
@@ -861,7 +1327,7 @@ async function openMic(){
   if(mediaStream && mediaStream.getAudioTracks().some(t => t.readyState === 'live')) return mediaStream;
   return navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
 }
-async function transcribe(blob){
+async function transcribe(blob, seconds){
   const form = new FormData();
   form.append('file', blob, blob.type.includes('mp4') ? 'speech.mp4' : 'speech.webm');
   form.append('model_id', model.speech);
@@ -875,13 +1341,14 @@ async function transcribe(blob){
     const err = new Error(`ElevenLabs error ${res.status}: ${(await res.text().catch(()=>'')).slice(0,200)}`);
     err.status = res.status; throw err;
   }
+  spend({ listen: seconds * LISTEN_PRICE }, 'Listening', `${modelName(model.speech)}: ${seconds.toFixed(1)}s of audio`);
   return ((await res.json()).text || '').trim();
 }
 
 // What the speech service returned for each recording. Kept in memory only and wiped when JARVIS locks.
 let heard = [];
-function noteHeard(text, seconds, problem){
-  heard.unshift({ time: new Date().toTimeString().slice(0,8), text, problem, info: `${seconds.toFixed(1)}s recording, ${model.speech}` });
+function noteHeard(text, seconds, problem, wasLive){
+  heard.unshift({ time: new Date().toTimeString().slice(0,8), text, problem, info: `${seconds.toFixed(1)}s recording, ${wasLive ? `${liveModel()}, live` : model.speech}` });
   heard.length = Math.min(heard.length, 30);
   renderHeard();
 }
@@ -905,8 +1372,10 @@ async function startListening(){
   }
   primeAudio();
   hushSearches();
+  endLive(); dropDraft(); draftsUsed = 0;
   cancelTurn();     // holding the mic interrupts JARVIS, even mid-answer
   stopSpeaking();   // so the mic doesn't pick up JARVIS's own voice
+  if(canLive() && audioCtx) loadWorklet().catch(()=>{});   // ready by the time the mic opens
   const id = ++holdId;
   listening = true; els.micBtn.classList.add('listening');
   els.input.value = '';
@@ -925,6 +1394,7 @@ async function startListening(){
     heldSince = Date.now();
     hardStopTimer = setTimeout(endListening, MAX_LISTEN_MS);
     setCaption('Listening…', true);
+    if(canLive()) live = startLive(stream);
   }catch(err){
     if(id !== holdId) return;
     stopListeningUI(); micOff();
@@ -936,8 +1406,10 @@ async function startListening(){
 async function endListening(){
   if(!listening) return;
   const id = ++holdId;
-  const recorder = mediaRecorder, chunks = recordedChunks;
+  const recorder = mediaRecorder, chunks = recordedChunks, heldUntil = Date.now();
   stopListeningUI();
+  const session = live; live = null;
+  const liveText = session ? session.finish() : Promise.resolve(null);
   if(!recorder || recorder.state === 'inactive'){ setCaption('Hold the mic until it says Listening, then speak.', true); return; }
   mediaRecorder = null;
   const blob = await new Promise(resolve=>{
@@ -947,21 +1419,25 @@ async function endListening(){
   // Mic off before JARVIS speaks: Android changes audio mode when the mic closes,
   // and doing that mid-sentence can cut off the sound.
   if(!listening) micOff();
-  if(id !== holdId) return;
-  const heldFor = (Date.now() - heldSince) / 1000;
-  if(heldFor < 0.4){ setCaption('Hold the mic while you speak, then release.', true); return; }
+  if(id !== holdId){ if(session) session.close(); return; }
+  const heldFor = (heldUntil - heldSince) / 1000;
+  if(heldFor < 0.4){ if(session) session.close(); dropDraft(); setCaption('Hold the mic while you speak, then release.', true); return; }
   setCaption('Transcribing…', true);
   els.micBtn.disabled = true;
   try{
     const sentAt = performance.now();
-    const text = await transcribe(blob);
-    log(`Speech understood in ${((performance.now() - sentAt) / 1000).toFixed(1)}s.`);
+    let text = await liveText;
+    const wasLive = !!text;
+    if(!text && !state.locked) text = await transcribe(blob, heldFor);
+    log(`Speech understood in ${((performance.now() - sentAt) / 1000).toFixed(1)}s${wasLive ? ' (live)' : ''}.`);
+    if(canLive()) getPass().catch(()=>{});   // ready for next time
     if(state.locked) return;
-    noteHeard(text, heldFor, '(no words found)');
+    noteHeard(text, heldFor, '(no words found)', wasLive);
     if(id !== holdId) return;
     if(text){ els.input.value = text; handleSend(); }
-    else setCaption("Didn't catch that. Try again.", true);
+    else { dropDraft(); setCaption("Didn't catch that. Try again.", true); }
   }catch(err){
+    dropDraft();
     log(`Transcription failed: ${err.message}`, 'warn');
     if(!state.locked) noteHeard('', heldFor, '(transcription failed, see Telemetry)');
     if(id === holdId) setCaption(err.status === 401 || err.status === 403
@@ -1463,6 +1939,13 @@ function startVoice(onFirstSound){
   const cues = model.voice.startsWith('eleven_v4');   // only these voices understand [laughs] and the like
   let pending = '', waiting = [], cut = 0, loading = 0, nextToPlay = 0, playAt = 0;
   let said = '', gap = 0;
+  let bill = null, billed = 0, clips = 0;   // one line in the cost log per reply spoken
+  const charge = (using, clip, approx)=>{
+    const cost = clip.length * (VOICE_PRICE[using] || 0) / 1000;
+    billed += clip.length; clips++;
+    if(!bill){ bill = spend({ voice: cost }, 'Voice', ()=> `${modelName(using)}: ${billed} characters in ${clips} ${clips === 1 ? 'clip' : 'clips'}`, approx); return; }
+    addToday('voice', cost); bill.total += cost; bill.approx = bill.approx || approx; renderCosts();
+  };
   let spoken = 0, played = 0, ended = false, stopped = false, failed = false, settle;
   const finished = new Promise(resolve=>{ settle = resolve; });
 
@@ -1530,12 +2013,13 @@ function startVoice(onFirstSound){
       if(before) context.previous_text = v4 ? before.slice(-CONTEXT_V4).replace(/^\S*\s/, '') : before;
       if(after && !v4) context.next_text = after.slice(0, CONTEXT);
     }
-    let res = await send(context);
+    let res = await send(context).catch(err=>{ if(abort.signal.aborted) charge(using, clip, true); throw err; });
     if((res.status === 400 || res.status === 422) && Object.keys(context).length){
       res = await send({});
       if(res.ok && !noContext.has(using)){ noContext.add(using); log(`${using} does not accept earlier text, so clips are voiced separately.`); }
     }
     if(!res.ok) throw new Error(`ElevenLabs error ${res.status}: ${(await res.text().catch(()=>'')).slice(0,200)}`);
+    charge(using, clip, false);
     return audioCtx.decodeAudioData(await res.arrayBuffer());
   }
   function play(){   // queue clips back to back, always in order
@@ -1601,6 +2085,14 @@ async function listVoices(){
   }
 }
 document.getElementById('listVoicesBtn').onclick = listVoices;
+{
+  const toggle = document.getElementById('liveToggle');
+  toggle.classList.toggle('on', liveOn);
+  toggle.onclick = ()=>{
+    liveOn = !liveOn; liveFails = 0; toggle.classList.toggle('on', liveOn);
+    try{ localStorage.setItem(LIVE, liveOn ? '1' : '0'); }catch(e){}
+  };
+}
 document.getElementById('testVoiceBtn').onclick = async ()=>{
   if(state.busy || listening) return;
   hushSearches();
@@ -1633,7 +2125,13 @@ if(oldTrading.length) log(`Erased ${oldTrading.length} saved items from the old 
 
 if(window.top !== window.self){ document.body.replaceChildren('JARVIS cannot run inside another page.'); }
 else if(!(window.crypto && crypto.subtle)){ setCaption('Open JARVIS from its https address. Encryption is not available here.', false); }
-else showLock(localStorage.getItem(VAULT) ? 'unlock' : 'create', true);
+else {
+  const slow = new Promise(resolve => setTimeout(resolve, 3000, false));   // never leave you waiting on storage
+  Promise.race([resumeSession(), slow]).then(resume=>{
+    if(resume){ resume(); afterUnlock(); }
+    else showLock(localStorage.getItem(VAULT) ? 'unlock' : 'create', true);
+  });
+}
 
 if('serviceWorker' in navigator){
   window.addEventListener('load', ()=>{
