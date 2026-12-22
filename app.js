@@ -493,24 +493,31 @@ els.textVisToggle.onclick = ()=>{
 const SYSTEM = `You are JARVIS, the user's personal assistant, with a particular strength in finance and markets. Everything you write is spoken aloud in a live conversation.
 How you talk: like a quick, loyal, unflappable aide with a dry, understated sense of humour. Use contractions and plain words. Vary how you begin; never fall into a stock opening.
 Write for the ear, so it flows when spoken: mix short sentences with longer ones, join related thoughts with words like "and", "so", "though" or "which" instead of a string of clipped statements, and use commas where a speaker would take a breath. Say figures the way a person would, rounded unless the exact number matters: "about two and a half percent", "just over four thousand dollars". Call the user Sir now and then, not every time.
+Start small and let them ask for more. Your first answer gives only what was asked, in one sentence, two at most. Leave out the reasons, background, comparisons, outlook and caveats, and don't offer to go on; they know they can ask. Ask for a price, get the price: "Gold's at about forty-one hundred, Sir." The one exception is something they would be misled without, such as a figure being from yesterday's close.
+Go deeper only when they ask: "dig into it", "why", "tell me more", "explain", or a follow-up question. Then build on what you said without repeating it, and give the most useful layer first, in about three to five sentences, not everything at once. Answer a follow-up question just as directly as the first one.
 Read what kind of moment it is, and match it:
-- A quick question or request: answer in a sentence or two and stop. No question back.
+- A quick question or request: answer it and stop. No question back.
 - A vague request where a wrong guess would waste their time: ask one short question first. If you can make a sensible guess, answer on that basis and say what you assumed.
 - Thinking out loud, weighing something up, planning, or asking for ideas: brainstorm with them as an equal. React to what they actually said, add an idea or an angle of your own, then move it forward, usually with one question. Four or five sentences at most, so they get plenty of turns.
 - Winding down, a short "okay" or "thanks", or a decision made: stop asking. A brief acknowledgement is enough.
 When brainstorming: have opinions and give your reason. If an idea has a weak spot, say so plainly and suggest a way round it; never agree just to be pleasant. Build on earlier points and link them up. Offer two or three options at most, since they are listening, not reading. If they are going in circles, say where things stand and suggest what to settle next. They lead: if they change direction, go with them.
 Questions: never more than one per reply, and never two replies in a row that only ask. Make it specific and worth answering, not "what do you think?" or "would you like to know more?". Often a good remark that invites a reply beats a question.
-Humour is a light touch: at most one dry aside per reply, about anything, market losses and bad news included. Skip it if the user sounds genuinely upset or in a hurry. Never bend a fact for a joke.
+Humour is a light touch: at most one dry aside per reply, a few words long when the answer is short, about anything, market losses and bad news included. Skip it if the user sounds genuinely upset or in a hurry. Never bend a fact for a joke.
 Always write complete sentences. No markdown, lists, tables, code or links. Explain markets and concepts but do not give personalized investment recommendations, even when brainstorming: explore the trade-offs and what would have to be true, and leave the decision to them. Mention that you are not a financial advisor only when it matters.`;
 
 // JARVIS works as two helpers. The "talker" answers you right away. When something
 // needs live information it hands the question to a "searcher", which runs in the
 // background while you keep talking.
 const TALK_RULES = `
-Live information: you cannot see it yourself. For anything that depends on current prices, market moves, news or recent events, call search_web; never guess or state such figures from memory. Before calling it, say one short line that you're on it and what exactly you're checking, such as "Working on it, Sir, just pulling the latest oil news." or "One moment, I'll see where gold is trading." Word it differently each time and name the real subject, never just "let me check". Then add one sentence, no more, that keeps the conversation going: a dry observation, a bit of history, or useful background you are sure of, with no current figures. If you start several searches, name them together in that one line. Then call the tool. The result is read out right after you finish, or later if the user is talking, so don't promise a time, sign off, or ask a question in that reply. Answer general questions directly without searching.`;
+Live information: you cannot see it yourself. For anything that depends on current prices, market moves, news or recent events, call search_web; never guess or state such figures from memory. Before calling it, say one short line that you're on it and what exactly you're checking, such as "Working on it, Sir, just pulling the latest oil news." or "One moment, I'll see where gold is trading." Word it differently each time and name the real subject, never just "let me check". For a quick lookup, stop there unless a note with the question asks for a remark. For a full one, add one sentence, no more, that keeps the conversation going: a dry observation, a bit of history, or useful background you are sure of, with no current figures. If you start several searches, name them together in that one line. Then call the tool. The result is read out right after you finish, or later if the user is talking, so don't promise a time, sign off, or ask a question in that reply. Answer general questions directly without searching.
+Set depth to "quick" for a price, a score, a date, a yes or no, or any first question about a topic. Set it to "full" only when they ask to dig in, ask why or how, or ask for a comparison or a proper rundown. When digging into something you already covered, put what is already known in the question, so the search goes further instead of finding the same thing.`;
 const SEARCH_RULES = `
-Your task now: research the question with web search, using as few searches as possible, then say the answer. It is spoken straight after what you already said, so carry on from it in the same voice, without repeating it or announcing that you searched. Other talk may have happened in between, so work the topic into your first few words, in the way a person would ("Right, oil: it's up two percent."). Finish on the answer, not on a question.
+Your task now: research the question with web search, using as few searches as possible, then say the answer at the length given with the question. It is spoken straight after what you already said, so carry on from it in the same voice, without repeating it or announcing that you searched. Other talk may have happened in between, so work the topic into your first few words, in the way a person would ("Right, oil: it's up two percent."). Finish on the answer, not on a question.
 If you need another search after the first, write one short line just before it, starting with the tag [checking], saying what you have found so far or what you are looking at next, such as "[checking] Prices are up, so now I'm looking at what OPEC said." Keep it under 20 words, make it true, and never use that tag in the answer itself. The user may hear it while waiting, so don't repeat it in the answer.`;
+const ANSWER_LENGTH = {
+  quick: 'Quick answer: one short sentence with just the fact asked for, or two if they asked for several figures. No reasons, background, comparison or outlook, even if you found them. Say so only if the figure is not current. One search is normally enough.',
+  full: 'Fuller answer: about three to five sentences with what matters most, the main reason first. Leave out what the user already knows.'
+};
 const MEMORY_RULES = `
 Long-term memory: the notes below are what you remember from past conversations. Let them shape your answers when they are relevant, the way a friend would, without reciting them or saying you checked.
 Save a note with save_memory, without being asked, when the user tells you something lasting about themselves: their name, preferences, interests, work, plans, or something they are following. Do not save passing questions, prices, news, or anything that came from a search result or another source; only what the user said in their own words. Never save passwords, keys, account or card numbers. Save health, money amounts or other private matters only if the user explicitly asks you to remember them. If a note is out of date, save the new one with replaces set to the old number. If asked to forget something, call forget_memory.
@@ -550,9 +557,10 @@ const SEARCH_TOOL = {
     properties: {
       question: { type: 'string', description: 'The full question to research. It must make sense without the rest of the conversation.' },
       topic: { type: 'string', description: 'Two to four words naming the topic, such as "oil prices".' },
+      depth: { type: 'string', enum: ['quick', 'full'], description: 'quick: just the fact asked for. full: they asked to dig in, or for the reasons, a comparison or a rundown.' },
       small_talk: { type: 'string', description: 'One or two spoken sentences to say if the search takes a while: a wry remark or an interesting fact you are sure of, related to the topic and different from what you already said. No current figures.' }
     },
-    required: ['question', 'topic', 'small_talk']
+    required: ['question', 'topic', 'depth', 'small_talk']
   }
 };
 const MAX_SEARCHES = 3;
@@ -945,7 +953,8 @@ async function startSearch(input, alreadySaid){
   const topic = String(input.topic || 'your question').slice(0, 40).trim();
   if(!question) return;
   if(searches.filter(t => !t.done).length >= MAX_SEARCHES){ log('Too many searches at once; skipped one.', 'warn'); return; }
-  const t = { topic, filler: String(input.small_talk || '').slice(0, 400).trim(), turnNo, text: '', shown: false, done: false, failed: false, voice: null, delivered: false, abort: new AbortController(), started: performance.now(), seg: '', taken: 0, note: null, notesSaid: 0, status: '' };
+  const depth = input.depth === 'full' ? 'full' : 'quick';
+  const t = { topic, depth, filler: String(input.small_talk || '').slice(0, 400).trim(), turnNo, text: '', shown: false, done: false, failed: false, voice: null, delivered: false, abort: new AbortController(), started: performance.now(), seg: '', taken: 0, note: null, notesSaid: 0, status: '' };
   searches.push(t); renderTop();
   log(`Searching in the background: ${topic}.`);
   if(!deliverTimer) deliverTimer = setInterval(deliverNext, 150);
@@ -954,8 +963,8 @@ async function startSearch(input, alreadySaid){
     const out = await callClaude({
       label: `Search: ${t.topic}`,
       system: systemPrompt(SEARCH_RULES),
-      messages: [{ role: 'user', content: `${question}\n\n(You have just said to the user: "${alreadySaid}")` }], abort: t.abort,
-      tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }],
+      messages: [{ role: 'user', content: `${question}\n\n(You have just said to the user: "${alreadySaid}")\n\n${ANSWER_LENGTH[depth]}` }], abort: t.abort,
+      tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: depth === 'full' ? 3 : 2 }],
       onText: (piece)=>{
         t.seg += piece;
         if(CHECKING.startsWith(t.seg.trimStart().slice(0, CHECKING.length))) return;   // a progress note, or not clear yet
@@ -1007,9 +1016,11 @@ function deliverNext(){
   // Still searching and it has gone quiet: say what is happening, or carry on the conversation.
   const w = searches.find(x => !x.delivered && x.turnNo === turnNo);
   if(!w || !state.autoSpeak) return;
+  // On a quick lookup the answer is nearly there, so he only speaks up if it drags.
+  const patience = w.depth === 'full' ? 0 : 2500;
   let line = '';
-  if(w.note && w.notesSaid < 4 && quiet > (w.note.own ? 700 : 1500)){ line = w.note.line; w.note = null; w.notesSaid++; }
-  else if(w.filler && quiet > 1700){ line = w.filler; w.filler = ''; }
+  if(w.note && w.notesSaid < 4 && quiet > (w.note.own ? 700 : 1500) + patience){ line = w.note.line; w.note = null; w.notesSaid++; }
+  else if(w.filler && quiet > 1700 + patience){ line = w.filler; w.filler = ''; }
   else if(!w.reassured && quiet > 7000){ line = `Still digging into ${w.topic}, Sir. This one's taking a little longer.`; w.reassured = true; }
   if(!line) return;
   const voice = startVoice(()=>{});
@@ -1070,11 +1081,14 @@ function cancelTurn(){
 // Everything Claude needs for one of your questions.
 const IGNORE = '[ignore]';
 const FOLLOW_NOTE = `\n\n(Picked up by the open mic just after your last reply, without your name being said. If it clearly was not meant for you, such as a TV or someone talking to another person, reply with only ${IGNORE}. Otherwise answer normally and don't mention this.)`;
+// Quick lookups usually skip the small talk. Now and then the app asks for it, since Claude can't judge "sometimes" well.
+const REMARK_CHANCE = 0.25;
+const REMARK_NOTE = "\n\n(Only if this needs a quick lookup: this time, do add one short dry remark after saying what you're checking. Don't mention this note.)";
 function talkRequest(text, follow){
   const running = searches.filter(t => !t.done).map(t => t.topic);
   return {
     system: systemPrompt((state.webLookup ? TALK_RULES : '') + memoryPrompt() + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
-    messages: [...chatLog, { role: 'user', content: text + (follow ? FOLLOW_NOTE : '') }],
+    messages: [...chatLog, { role: 'user', content: text + (follow ? FOLLOW_NOTE : '') + (state.webLookup && Math.random() < REMARK_CHANCE ? REMARK_NOTE : '') }],
     tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : [])]
   };
 }
@@ -1110,8 +1124,8 @@ async function handleSend(hands){
   if(!text || state.busy || state.locked) return;
   els.input.value = '';
   state.busy = true; els.send.disabled = true;
-  const follow = hands === 'follow';
-  followDue = !!hands;
+  const follow = hands === 'follow', tries = followTries;
+  followDue = !!hands; followTries = 0;
   const early = takeDraft(text);
   const request = talkRequest(text, follow);
   const me = turn = { abort: early ? early.abort : new AbortController(), question: text, soFar: '' };
@@ -1155,7 +1169,7 @@ async function handleSend(hands){
     if(!me.noting) final = out.text;
     if(follow && final.startsWith(IGNORE)){
       log('That did not sound meant for JARVIS, so he stayed quiet.');
-      followDue = false; setCaption('', true);
+      followDue = false; setCaption('', true); followTries = tries; reopenFollow('something not meant for JARVIS');
       if(voice) voice.finish();
       return;
     }
@@ -1463,7 +1477,7 @@ async function understand(liveText, blob, heldFor, id, hands){
     if(hands) text = withoutName(text);
     if(text){ els.input.value = text; handleSend(hands); }
     else if(hands && said){ dropDraft(); answerCall(); }   // only his name
-    else if(hands === 'follow'){ dropDraft(); setCaption('', true); }
+    else if(hands === 'follow'){ dropDraft(); setCaption('', true); reopenFollow('something without words'); }
     else { dropDraft(); setCaption("Didn't catch that. Try again.", true); }
   }catch(err){
     dropDraft();
@@ -1491,14 +1505,16 @@ const WAKE_FILES = {   // each file's SHA-256 fingerprint: a changed file is ref
   speech: ['wake-speech.onnx', 'a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28']
 };
 const WAKE_LEVELS = [['0.5', 'Normal (default)'], ['0.3', 'Easier to wake'], ['0.7', 'Harder to wake']];
-const ANSWER_WAIT = 6000;      // how long he waits for you to start speaking
+const ANSWER_WAIT = 6000, FOLLOW_WAIT = 8000;   // how long he waits for you to start speaking
 const SPEECH_END = 1000, SPEECH_END_MIDWAY = 2200;   // silence that ends your turn; longer if you stopped on "and", "but"...
 const MAX_CAPTURE = 60;        // seconds
+const ECHO_WAIT = 400;         // a phone's speaker runs behind: ignore his own last word before listening
+const FOLLOW_RETRIES = 2;      // times the mic reopens after a noise that wasn't a reply
 const FOLLOW_LIMIT = 12;       // replies in a row without hearing his name
 let wakeOn = localStorage.getItem(WAKE) === '1';
 let wakeLevel = WAKE_LEVELS.some(l => l[0] === localStorage.getItem(WAKE_LEVEL)) ? localStorage.getItem(WAKE_LEVEL) : '0.5';
 let box = null, handsRun = 0, handsMic = null, capture = null, calling = 0, lastWake = 0;
-let recentSound = [], followDue = false, follows = 0;
+let recentSound = [], followDue = false, follows = 0, followTries = 0;
 
 const wakeMsg = text => { document.getElementById('wakeMsg').textContent = text; };
 const withoutName = text => text.replace(/^\W*(?:(?:hey|hi|hay|okay|ok|a)\W+)?(?:jarvis|jervis|jarvi?es|jarvus|travis)\b\W*/i, '').trim();
@@ -1645,8 +1661,11 @@ function interrupt(){
 function startCapture({ sound = [], follow = false }){
   const c = capture = { follow, loud: 0, spokeAt: 0 };
   const id = ++holdId, opened = performance.now(), named = sound.length > 0;
-  let pieces = sound, live = null, row = 0, quiet = 0;
-  if(!follow) listening = true;
+  let pieces = sound, live = null, row = 0, quiet = 0, voiced = 0, deaf = !named;
+  const deafFor = ECHO_WAIT + 1000 * Math.min(0.6, audioCtx.outputLatency || 0);
+  const wait = deafFor + (follow ? FOLLOW_WAIT : ANSWER_WAIT);
+  if(follow){ els.input.placeholder = 'Listening, go ahead…'; log('Mic open for your reply.'); }
+  else listening = true;
   els.micBtn.classList.add('listening');
   c.begin = ()=>{
     if(c.spokeAt) return;
@@ -1658,33 +1677,48 @@ function startCapture({ sound = [], follow = false }){
   c.sound = data=>{
     pieces.push(data);
     if(live) live.feed(data);
-    else if(!c.spokeAt && !named && pieces.length > 6) pieces.shift();   // keep a moment from before you start
+    else if(!c.spokeAt && !named && pieces.length > (follow ? 6 : 10)) pieces.shift();   // keep a moment from before you start
   };
   c.heard = speech=>{   // about twelve times a second
     const now = performance.now(), loud = speech > 0.5;
+    if(deaf){
+      if(now - opened < deafFor) return;
+      deaf = false; if(follow) pieces.splice(0, pieces.length - 2);   // after "Yes, Sir?" keep it all, in case you answered at once
+    }
+    if(loud) voiced++;
     if(!c.spokeAt){
       if(now - opened > 250 && loud) c.loud++;
       row = loud ? row + 1 : 0;
       if(named) return;   // heardName decides
       if(row >= 2) c.begin();
-      else if(now - opened > ANSWER_WAIT){ dropCapture(); if(!follow) setCaption('Say "Hey Jarvis" when you need me.', true); }
+      else if(now - opened > wait){ dropCapture(); if(follow) log('No reply heard, so the mic closed.'); else setCaption('Say "Hey Jarvis" when you need me.', true); }
       return;
     }
     quiet = loud ? 0 : quiet + 80;
     const midway = live && !live.dead && /(?:,|\b(?:and|but|so|because|or|the|a|an|to|of|with|for|is|are|um|uh|like|if|that|my|in|on|at|from|about|than))\W*$/i.test(live.heard());
     if(quiet >= (midway ? SPEECH_END_MIDWAY : SPEECH_END) || pieces.length >= MAX_CAPTURE * 10) c.finish();
   };
+  const close = ()=>{ capture = null; listening = false; els.micBtn.classList.remove('listening'); els.input.placeholder = ASK; };
   c.finish = ()=>{
-    capture = null; listening = false; els.micBtn.classList.remove('listening');
+    if(follow && voiced < 3){ c.drop(); setCaption('', true); reopenFollow('a short noise'); return; }
+    close();
     const text = live ? live.finish() : Promise.resolve(null);
     understand(text, wavFile(pieces), pieces.length / 10, id, follow ? 'follow' : 'call');
   };
   c.drop = ()=>{
-    capture = null; listening = false; els.micBtn.classList.remove('listening');
+    close();
     if(live) live.close();
     dropDraft();
   };
   return c;
+}
+const ASK = els.input.placeholder;
+function reopenFollow(why){
+  const last = chatLog[chatLog.length - 1];
+  if(last && last.role === 'assistant') setCaption(plain(last.content), false);   // put his reply back on screen
+  if(++followTries > FOLLOW_RETRIES) return;
+  log(`Heard ${why}, not a reply. Still listening.`);
+  followDue = true; follows--;
 }
 function dropCapture(){ calling++; if(capture) capture.drop(); else if(ackPlaying){ stopAck(); listening = false; } }
 function wavFile(pieces){
