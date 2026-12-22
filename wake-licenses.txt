@@ -1,0 +1,12 @@
+Third-party files used for the "Hey Jarvis" wake word. All are unmodified copies, renamed.
+
+wake-engine.js, wake-engine.wasm
+  ONNX Runtime Web 1.31.1, Microsoft. MIT License. https://github.com/microsoft/onnxruntime
+  (wake-engine.js has only its source-map comment removed.)
+
+wake-hey-jarvis.onnx, wake-sound.onnx, wake-features.onnx
+  openWakeWord v0.5.1 models, David Scripka. https://github.com/dscripka/openWakeWord
+  Pre-trained models: CC BY-NC-SA 4.0 (non-commercial use only).
+
+wake-speech.onnx
+  Silero VAD, Silero Team. MIT License. https://github.com/snakers4/silero-vad

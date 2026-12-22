@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://api.anthropic.com https://api.elevenlabs.io wss://api.elevenlabs.io; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://api.anthropic.com https://api.elevenlabs.io wss://api.elevenlabs.io; manifest-src 'self'; worker-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
 <title>JARVIS Console</title>
@@ -170,6 +170,7 @@
   @media (min-height:700px){
     .sphere-shell{width:min(70vw, 54vh, 420px);}
   }
+  .mic-btn.waiting:not(.listening){ box-shadow:0 0 0 3px rgba(138,58,255,.45); }
   #heardLog, #costLog{ font-size:13px; line-height:1.5; max-height:260px; color:var(--text); }
   #costSum{ font-size:14px; line-height:1.5; margin-bottom:10px; }
   #costSum b{ display:block; font-weight:600; }
@@ -248,6 +249,10 @@
     <h3>VOICE</h3>
     <div class="toggle-row"><span>AUTO-SPEAK REPLIES</span><div class="switch on" id="autoSpeakToggle"></div></div>
     <div class="toggle-row"><span>LISTEN LIVE (faster replies)</span><div class="switch" id="liveToggle"></div></div>
+    <div class="toggle-row"><span>"HEY JARVIS" (hands-free)</span><div class="switch" id="wakeToggle"></div></div>
+    <p class="note" id="wakeMsg" aria-live="polite"></p>
+    <label class="pick" for="wakeLevel">How easily he wakes</label>
+    <select class="pick-select" id="wakeLevel"></select>
     <select id="voiceSelect" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--mono);font-size:12px;outline:none;margin-top:8px;">
       <option value="21m00Tcm4TlvDq8ikWAM">Rachel (default)</option>
     </select>

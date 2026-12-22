@@ -318,6 +318,7 @@ function afterUnlock(){
   else setCaption('JARVIS online. Hold the mic, or type a question below.', true);
   if(keys.eleven) listVoices();
   if(canLive()) getPass().catch(()=>{});
+  startHands();
 }
 lockUi.lockForm.onsubmit = async (e)=>{
   e.preventDefault();
@@ -392,6 +393,7 @@ lockUi.lockForgot.onclick = ()=>{
   }
   if(fingerAsk) fingerAsk.abort();
   localStorage.removeItem(VAULT); localStorage.removeItem(FINGER); localStorage.removeItem(SPEND); spendDays = {}; endSession();
+  if(window.caches) caches.delete(ACK_CACHE);
   showLock('create');
 };
 document.getElementById('lockBtn').onclick = ()=> lockNow(false);
@@ -404,7 +406,7 @@ document.addEventListener('visibilitychange', ()=>{
     lockedWhileAway = false;
   }
   else if(Date.now() - lastUsed > limitMs()) lockNow(true);
-  else noteUse();
+  else { noteUse(); startHands(); }
   keepAwake();   // the browser drops this whenever the app is hidden
 });
 
@@ -1066,11 +1068,13 @@ function cancelTurn(){
   remember('user', t.question); remember('assistant', t.soFar);
 }
 // Everything Claude needs for one of your questions.
-function talkRequest(text){
+const IGNORE = '[ignore]';
+const FOLLOW_NOTE = `\n\n(Picked up by the open mic just after your last reply, without your name being said. If it clearly was not meant for you, such as a TV or someone talking to another person, reply with only ${IGNORE}. Otherwise answer normally and don't mention this.)`;
+function talkRequest(text, follow){
   const running = searches.filter(t => !t.done).map(t => t.topic);
   return {
     system: systemPrompt((state.webLookup ? TALK_RULES : '') + memoryPrompt() + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
-    messages: [...chatLog, { role: 'user', content: text }],
+    messages: [...chatLog, { role: 'user', content: text + (follow ? FOLLOW_NOTE : '') }],
     tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : [])]
   };
 }
@@ -1085,7 +1089,7 @@ function startDraft(text){
   if(!keys.anthropic || state.locked || draftsUsed >= DRAFTS_PER_HOLD || text.split(/\s+/).length < 3) return;
   if(draft && draft.words === sameWords(text)) return;
   dropDraft(); draftsUsed++;
-  const req = talkRequest(text), events = [];
+  const req = talkRequest(text, capture && capture.follow), events = [];
   let to = null;
   const pass = name => (...args)=>{ if(to) to[name](...args); else events.push([name, args]); };
   const d = draft = { words: sameWords(text), key: draftKey(req), abort: new AbortController(), failed: false, started: performance.now() };
@@ -1101,13 +1105,15 @@ function takeDraft(text){   // the draft for exactly these words, if there is on
   d.abort.abort();
   return null;
 }
-async function handleSend(){
+async function handleSend(hands){
   const text = els.input.value.trim();
   if(!text || state.busy || state.locked) return;
   els.input.value = '';
   state.busy = true; els.send.disabled = true;
+  const follow = hands === 'follow';
+  followDue = !!hands;
   const early = takeDraft(text);
-  const request = talkRequest(text);
+  const request = talkRequest(text, follow);
   const me = turn = { abort: early ? early.abort : new AbortController(), question: text, soFar: '' };
   const started = performance.now();
   const seconds = ()=> ((performance.now() - started) / 1000).toFixed(1) + 's';
@@ -1122,6 +1128,10 @@ async function handleSend(){
     const handlers = {
       onText: (piece, soFar)=>{
         if(turn !== me) return;
+        if(follow && !me.sure){   // hold back until it's clear this isn't the ignore signal
+          if(IGNORE.startsWith(soFar.trim().slice(0, IGNORE.length))) return;
+          me.sure = true; piece = soFar;
+        }
         if(!me.soFar) log(`Claude started writing after ${seconds()}.`);
         me.soFar = soFar;
         setCaption(plain(soFar), false);
@@ -1143,6 +1153,12 @@ async function handleSend(){
     if(turn !== me && !me.noting) return;
     calls = out.calls;
     if(!me.noting) final = out.text;
+    if(follow && final.startsWith(IGNORE)){
+      log('That did not sound meant for JARVIS, so he stayed quiet.');
+      followDue = false; setCaption('', true);
+      if(voice) voice.finish();
+      return;
+    }
     if(!final && calls.some(c => c.name === 'search_web')){
       const topics = calls.filter(c => c.name === 'search_web').map(c => String(c.input.topic || '').trim()).filter(Boolean);
       final = topics.length ? `Working on it, Sir. Looking up ${topics.join(' and ')} now.` : 'Working on it, Sir.'; if(voice) voice.add(final); }
@@ -1225,7 +1241,7 @@ function toBase64(buffer){
   return btoa(s);
 }
 const loadWorklet = ()=> workletReady = workletReady || audioCtx.audioWorklet.addModule('mic-worklet.js');
-function startLive(stream){
+function startLive(stream, clean = x => x){   // no stream: sound is handed in through feed()
   const me = { words: '', done: [], ready: false, dead: false, released: false };
   let ws = null, node = null, source = null, queue = [], pauseTimer = null, settle = null;
   const using = liveModel();
@@ -1241,34 +1257,37 @@ function startLive(stream){
     if(settle) settle(null);
   };
   const fail = (why, oneOff)=>{ if(me.dead) return; liveProblem(why, oneOff); me.close(); };
-  const heardSoFar = ()=> [...me.done, me.words].join(' ').trim();
+  const heardSoFar = me.heard = ()=> clean([...me.done, me.words].join(' ').trim());
   const sound = data =>{
     if(me.dead || me.sealed) return;
     if(data === 'end') me.sealed = true;   // nothing after the final piece
     const piece = data === 'end' ? ['', true] : [toBase64(data), false];
     if(me.ready) send(...piece); else queue.push(piece);
   };
+  me.feed = sound;
   // finish(): the final text, or null if live listening didn't work out this time.
   me.finish = ()=>{
     if(me.dead) return Promise.resolve(null);
     me.released = true; clearTimeout(pauseTimer);
-    if(!node){ fail('it was still starting', true); return Promise.resolve(null); }
+    if(stream && !node){ fail('it was still starting', true); return Promise.resolve(null); }
     return new Promise(resolve=>{
       const timer = setTimeout(()=> fail(me.ready ? 'the final words did not arrive' : 'it connected too slowly', true), me.ready ? 1500 : 500);
       settle = text =>{ clearTimeout(timer); settle = null; resolve(text); };
-      node.port.postMessage('flush');
+      if(node) node.port.postMessage('flush'); else sound('end');
     });
   };
   (async ()=>{
     try{
       const pass = getPass(), began = performance.now();
-      await loadWorklet().catch(()=>{ workletReady = null; throw new Error('mic-worklet.js is missing or could not load'); });
-      if(me.dead) return;
-      if(performance.now() - began > 150){ fail('it was still starting', true); return; }   // your first words would be missing
-      source = audioCtx.createMediaStreamSource(stream);
-      node = new AudioWorkletNode(audioCtx, 'jarvis-mic', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit' });
-      node.port.onmessage = e => sound(e.data);
-      source.connect(node);
+      if(stream){
+        await loadWorklet().catch(()=>{ workletReady = null; throw new Error('mic-worklet.js is missing or could not load'); });
+        if(me.dead) return;
+        if(performance.now() - began > 150){ fail('it was still starting', true); return; }   // your first words would be missing
+        source = audioCtx.createMediaStreamSource(stream);
+        node = new AudioWorkletNode(audioCtx, 'jarvis-mic', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit' });
+        node.port.onmessage = e => sound(e.data);
+        source.connect(node);
+      }
       const token = await pass;
       liveToken = null;   // each pass works once
       if(me.dead) return;
@@ -1316,6 +1335,7 @@ function stopListeningUI(){
   clearTimeout(hardStopTimer);
 }
 function cancelRecording(){   // app hidden or locked: throw the audio away and switch the mic off
+  stopHands();
   holdId++;
   endLive(); dropDraft();
   if(listening){ stopListeningUI(); setCaption('Recording cancelled.', true); }
@@ -1329,7 +1349,7 @@ async function openMic(){
 }
 async function transcribe(blob, seconds){
   const form = new FormData();
-  form.append('file', blob, blob.type.includes('mp4') ? 'speech.mp4' : 'speech.webm');
+  form.append('file', blob, blob.type.includes('mp4') ? 'speech.mp4' : blob.type.includes('wav') ? 'speech.wav' : 'speech.webm');
   form.append('model_id', model.speech);
   form.append('language_code', 'en');          // no language guessing on short clips
   form.append('tag_audio_events', 'false');    // no "(click)" style tags
@@ -1361,10 +1381,11 @@ function renderHeard(){
     if(!h.text) row.className = 'warn';
     return row;
   }));
-  if(!heard.length) box.textContent = 'Nothing yet. Hold the mic and speak.';
+  if(!heard.length) box.textContent = 'Nothing yet. Talk to JARVIS and it shows up here.';
 }
 
 async function startListening(){
+  dropCapture();
   if(listening || state.locked) return;
   if(!keys.eleven){ setCaption('Add your ElevenLabs key in Settings to use the mic.', false); return; }
   if(!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) || typeof MediaRecorder === 'undefined'){
@@ -1404,7 +1425,7 @@ async function startListening(){
 }
 
 async function endListening(){
-  if(!listening) return;
+  if(!listening || capture) return;
   const id = ++holdId;
   const recorder = mediaRecorder, chunks = recordedChunks, heldUntil = Date.now();
   stopListeningUI();
@@ -1422,6 +1443,10 @@ async function endListening(){
   if(id !== holdId){ if(session) session.close(); return; }
   const heldFor = (heldUntil - heldSince) / 1000;
   if(heldFor < 0.4){ if(session) session.close(); dropDraft(); setCaption('Hold the mic while you speak, then release.', true); return; }
+  understand(liveText, blob, heldFor, id, '');
+}
+// hands: '' held the mic, 'call' said "Hey Jarvis", 'follow' answered him without saying it
+async function understand(liveText, blob, heldFor, id, hands){
   setCaption('Transcribing…', true);
   els.micBtn.disabled = true;
   try{
@@ -1434,7 +1459,11 @@ async function endListening(){
     if(state.locked) return;
     noteHeard(text, heldFor, '(no words found)', wasLive);
     if(id !== holdId) return;
-    if(text){ els.input.value = text; handleSend(); }
+    const said = text;
+    if(hands) text = withoutName(text);
+    if(text){ els.input.value = text; handleSend(hands); }
+    else if(hands && said){ dropDraft(); answerCall(); }   // only his name
+    else if(hands === 'follow'){ dropDraft(); setCaption('', true); }
     else { dropDraft(); setCaption("Didn't catch that. Try again.", true); }
   }catch(err){
     dropDraft();
@@ -1445,6 +1474,303 @@ async function endListening(){
       : err.status ? 'ElevenLabs could not transcribe that. If you changed the speech model, try the other one in Settings.'
       : 'Transcription failed. Check your connection and try again.', false);
   }finally{ els.micBtn.disabled = false; }
+}
+
+// ---------- "Hey Jarvis": hands-free listening ----------
+// The wake word runs on this phone, inside a sealed frame (wake.html) with no access to this page, your
+// keys or the internet. It is sent sound and answers with two numbers: how much that sounded like
+// "Hey Jarvis", and whether someone is speaking. Nothing goes to ElevenLabs until it hears the phrase,
+// or during the few seconds after a reply when you can answer without it.
+const WAKE = 'jarvis_wake', WAKE_LEVEL = 'jarvis_wake_level';
+const WAKE_FILES = {   // each file's SHA-256 fingerprint: a changed file is refused
+  engine: ['wake-engine.js', '559822fa5b39375700ecf8014314c9d7cee64380a35b9ee80384a51a6f870ae0'],
+  wasm: ['wake-engine.wasm', '4b884c203b0fa48d057be3332c65513ff85aa3c5bddd6946acc0fab7ecda001d'],
+  sound: ['wake-sound.onnx', 'ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f'],
+  features: ['wake-features.onnx', '70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f'],
+  word: ['wake-hey-jarvis.onnx', '94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb'],
+  speech: ['wake-speech.onnx', 'a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28']
+};
+const WAKE_LEVELS = [['0.5', 'Normal (default)'], ['0.3', 'Easier to wake'], ['0.7', 'Harder to wake']];
+const ANSWER_WAIT = 6000;      // how long he waits for you to start speaking
+const SPEECH_END = 1000, SPEECH_END_MIDWAY = 2200;   // silence that ends your turn; longer if you stopped on "and", "but"...
+const MAX_CAPTURE = 60;        // seconds
+const FOLLOW_LIMIT = 12;       // replies in a row without hearing his name
+let wakeOn = localStorage.getItem(WAKE) === '1';
+let wakeLevel = WAKE_LEVELS.some(l => l[0] === localStorage.getItem(WAKE_LEVEL)) ? localStorage.getItem(WAKE_LEVEL) : '0.5';
+let box = null, handsRun = 0, handsMic = null, capture = null, calling = 0, lastWake = 0;
+let recentSound = [], followDue = false, follows = 0;
+
+const wakeMsg = text => { document.getElementById('wakeMsg').textContent = text; };
+const withoutName = text => text.replace(/^\W*(?:(?:hey|hi|hay|okay|ok|a)\W+)?(?:jarvis|jervis|jarvi?es|jarvus|travis)\b\W*/i, '').trim();
+
+// Loads and checks the files, then starts the sealed frame. Resolves once it is ready to listen.
+function openBox(){
+  if(box) return box;
+  const opening = box = (async ()=>{
+    const files = {};
+    await Promise.all(Object.entries(WAKE_FILES).map(async ([name, [file, print]])=>{
+      const res = await fetch(file);
+      if(!res.ok) throw new Error(`${file} is missing. Upload it next to app.js`);
+      const bytes = await res.arrayBuffer();
+      const sum = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
+      if(sum !== print) throw new Error(`${file} is not the file JARVIS expects, so it was not run`);
+      files[name] = name === 'engine' ? new TextDecoder().decode(bytes) : bytes;
+    }));
+    const frame = document.createElement('iframe');
+    frame.sandbox = 'allow-scripts';   // and nothing else: no shared storage, no pop-ups, no access to this page
+    frame.src = 'wake.html'; frame.title = 'Wake word'; frame.setAttribute('aria-hidden', 'true'); frame.tabIndex = -1;
+    frame.style.cssText = 'position:fixed;width:1px;height:1px;border:0;opacity:0;pointer-events:none';
+    const line = new MessageChannel(), port = line.port1;
+    try{
+      await new Promise((resolve, reject)=>{
+        const timer = setTimeout(()=> reject(new Error('it took too long to start')), 40000);
+        window.addEventListener('message', e=>{
+          if(e.source !== frame.contentWindow || !e.data) return;
+          if(e.data.wakeBox === 'open') frame.contentWindow.postMessage({ files, port: line.port2 }, '*', [line.port2, files.wasm, files.sound, files.features, files.word, files.speech]);
+          if(e.data.wakeBox === 'failed') reject(new Error(String(e.data.why).slice(0, 200)));
+        });
+        port.onmessage = e=>{ if(e.data.ready){ clearTimeout(timer); resolve(); } else if(e.data.error) reject(new Error(e.data.error)); };
+        document.body.append(frame);
+      });
+    }catch(e){ frame.remove(); throw e; }
+    let checks = 0, spent = 0;
+    port.onmessage = e=>{
+      if(e.data.error){ log(`Hey Jarvis stopped: ${String(e.data.error).slice(0, 200)}`, 'warn'); frame.remove(); box = null; stopHands(); wakeMsg('Hey Jarvis stopped working. Turn it off and on again.'); return; }
+      if(++checks <= 50 && (spent += Number(e.data.ms) || 0) && checks === 50) log(`Hey Jarvis: each check takes ${(spent / 50).toFixed(0)} ms (it needs to stay under 80).`);
+      handsHeard(Number(e.data.score) || 0, Number(e.data.speech) || 0);
+    };
+    return port;
+  })();
+  opening.catch(()=>{ if(box === opening) box = null; });
+  return opening;
+}
+
+async function startHands(){
+  if(!wakeOn || state.locked || document.hidden || handsMic) return;
+  if(!keys.eleven){ wakeMsg('Add your ElevenLabs key first.'); return; }
+  const run = ++handsRun, mic = handsMic = { stream: null, node: null, source: null, port: null };
+  const current = ()=> run === handsRun && !state.locked;
+  try{
+    primeAudio();
+    wakeMsg('Starting. The first time downloads about 20 MB…');
+    mic.port = await openBox();
+    if(!current()) return;
+    // Echo cancelling is left off: on Android it switches the phone to call-quality sound, which would spoil his voice.
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+    if(!current()){ stream.getTracks().forEach(t => t.stop()); return; }
+    mic.stream = stream;
+    await loadWorklet().catch(()=>{ workletReady = null; throw new Error('mic-worklet.js is missing or could not load'); });
+    if(!current()) return;
+    mic.source = audioCtx.createMediaStreamSource(stream);
+    mic.node = new AudioWorkletNode(audioCtx, 'jarvis-mic', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit' });
+    mic.node.port.onmessage = e => handsSound(mic, e.data);
+    mic.source.connect(mic.node);
+    mic.port.postMessage('reset');
+    stream.getAudioTracks()[0].onended = ()=>{ if(handsMic === mic){ stopHands(); wakeMsg('Another app took the mic. Reopen JARVIS to listen again.'); } };
+    els.micBtn.classList.add('waiting');
+    wakeMsg(audioCtx.state === 'running' ? 'Listening for "Hey Jarvis".' : 'Tap the screen once to start listening.');
+    getAcks();
+  }catch(err){
+    if(run !== handsRun) return;
+    stopHands();
+    log(`Hey Jarvis could not start: ${err.message || err.name}`, 'warn');
+    wakeMsg(err.name === 'NotAllowedError' ? "Mic access is blocked. Allow it in Chrome's settings for this site." : `Could not start: ${err.message || err.name}.`);
+  }
+}
+function stopHands(){
+  handsRun++; calling++; followDue = false;
+  dropCapture(); stopAck();
+  recentSound = [];
+  els.micBtn.classList.remove('waiting');
+  const mic = handsMic; handsMic = null;
+  if(!mic) return;
+  if(mic.source) mic.source.disconnect();
+  if(mic.node){ mic.node.port.onmessage = null; mic.node.disconnect(); }
+  if(mic.stream) mic.stream.getTracks().forEach(t => t.stop());
+  wakeMsg(wakeOn && !state.locked ? 'Paused.' : '');
+}
+// Browsers only allow sound after a tap, so the first tap after opening finishes the job.
+document.addEventListener('pointerdown', ()=>{
+  if(!handsMic || !audioCtx || audioCtx.state === 'running') return;
+  audioCtx.resume().then(()=>{ if(handsMic && handsMic.node) wakeMsg('Listening for "Hey Jarvis".'); }).catch(()=>{});
+}, true);
+
+function handsSound(mic, data){
+  if(mic !== handsMic || !(data instanceof ArrayBuffer)) return;
+  if(listening && !capture) return;   // you are holding the mic button instead
+  recentSound.push(data); if(recentSound.length > 13) recentSound.shift();   // the last 1.3 seconds
+  if(capture) capture.sound(data);
+  const copy = data.slice(0); mic.port.postMessage(copy, [copy]);
+}
+function handsHeard(score, speech){
+  if(!handsMic || state.locked || (listening && !capture) || els.micBtn.disabled) return;
+  const now = performance.now();
+  const early = !capture || (capture.follow && (!capture.spokeAt || now - capture.spokeAt < 1500));
+  if(score >= Number(wakeLevel) && early && !ackPlaying && now - lastWake > 1500){ lastWake = now; heardName(score); return; }
+  if(capture) capture.heard(speech);
+}
+
+// He heard his name. If you carry on in the same breath he just listens; if you stop, he says "Yes, Sir?".
+function heardName(score){
+  log(`Heard "Hey Jarvis" (${Math.round(score * 100)}% sure).`, 'ok');
+  noteUse(); follows = 0; followDue = false;
+  dropCapture();
+  interrupt();
+  handsMic.port.postMessage('reset');
+  const call = ++calling, c = startCapture({ sound: recentSound.slice() });
+  setCaption('Listening…', true);
+  setTimeout(()=>{
+    if(call !== calling || capture !== c) return;
+    if(c.loud >= 2){ c.begin(); return; }
+    dropCapture(); answerCall();
+  }, 700);
+}
+async function answerCall(){
+  const call = ++calling;
+  setCaption('Yes, Sir?', false);
+  listening = true;   // holds back search results while he answers you
+  await playAck();
+  if(call !== calling) return;
+  listening = false;
+  if(!handsMic || state.locked) return;
+  startCapture({});
+  setCaption('Listening…', true);
+}
+function interrupt(){
+  hushSearches(); endLive(); dropDraft(); draftsUsed = 0;
+  cancelTurn(); stopSpeaking();
+}
+
+// Records one thing you say, deciding for itself when you have started and finished.
+function startCapture({ sound = [], follow = false }){
+  const c = capture = { follow, loud: 0, spokeAt: 0 };
+  const id = ++holdId, opened = performance.now(), named = sound.length > 0;
+  let pieces = sound, live = null, row = 0, quiet = 0;
+  if(!follow) listening = true;
+  els.micBtn.classList.add('listening');
+  c.begin = ()=>{
+    if(c.spokeAt) return;
+    c.spokeAt = performance.now(); quiet = 0;
+    listening = true; draftsUsed = 0;
+    if(follow){ hushSearches(); setCaption('Listening…', true); }
+    if(canLive()){ live = startLive(null, withoutName); pieces.forEach(p => live.feed(p)); }
+  };
+  c.sound = data=>{
+    pieces.push(data);
+    if(live) live.feed(data);
+    else if(!c.spokeAt && !named && pieces.length > 6) pieces.shift();   // keep a moment from before you start
+  };
+  c.heard = speech=>{   // about twelve times a second
+    const now = performance.now(), loud = speech > 0.5;
+    if(!c.spokeAt){
+      if(now - opened > 250 && loud) c.loud++;
+      row = loud ? row + 1 : 0;
+      if(named) return;   // heardName decides
+      if(row >= 2) c.begin();
+      else if(now - opened > ANSWER_WAIT){ dropCapture(); if(!follow) setCaption('Say "Hey Jarvis" when you need me.', true); }
+      return;
+    }
+    quiet = loud ? 0 : quiet + 80;
+    const midway = live && !live.dead && /(?:,|\b(?:and|but|so|because|or|the|a|an|to|of|with|for|is|are|um|uh|like|if|that|my|in|on|at|from|about|than))\W*$/i.test(live.heard());
+    if(quiet >= (midway ? SPEECH_END_MIDWAY : SPEECH_END) || pieces.length >= MAX_CAPTURE * 10) c.finish();
+  };
+  c.finish = ()=>{
+    capture = null; listening = false; els.micBtn.classList.remove('listening');
+    const text = live ? live.finish() : Promise.resolve(null);
+    understand(text, wavFile(pieces), pieces.length / 10, id, follow ? 'follow' : 'call');
+  };
+  c.drop = ()=>{
+    capture = null; listening = false; els.micBtn.classList.remove('listening');
+    if(live) live.close();
+    dropDraft();
+  };
+  return c;
+}
+function dropCapture(){ calling++; if(capture) capture.drop(); else if(ackPlaying){ stopAck(); listening = false; } }
+function wavFile(pieces){
+  const size = pieces.reduce((n, p) => n + p.byteLength, 0), head = new DataView(new ArrayBuffer(44));
+  const word = (at, s)=>{ for(let i = 0; i < 4; i++) head.setUint8(at + i, s.charCodeAt(i)); };
+  word(0, 'RIFF'); head.setUint32(4, 36 + size, true); word(8, 'WAVE'); word(12, 'fmt '); head.setUint32(16, 16, true);
+  head.setUint16(20, 1, true); head.setUint16(22, 1, true); head.setUint32(24, 16000, true); head.setUint32(28, 32000, true);
+  head.setUint16(32, 2, true); head.setUint16(34, 16, true); word(36, 'data'); head.setUint32(40, size, true);
+  return new Blob([head, ...pieces], { type: 'audio/wav' });
+}
+
+// After he finishes answering something you said hands-free, listen briefly so you can just reply.
+setInterval(()=>{
+  if(!followDue || !handsMic || state.locked) return;
+  if(turn || voiceNow || searches.length || listening || capture || ackPlaying || els.micBtn.disabled) return;
+  followDue = false;
+  if(++follows > FOLLOW_LIMIT) return;
+  startCapture({ follow: true });
+}, 250);
+
+// "Yes, Sir?" in his own voice: made once with ElevenLabs, then kept on this phone and reused for free.
+const ACKS = ['Yes, Sir?', "I'm listening, Sir.", 'Go ahead, Sir.', 'At your service, Sir.'];
+const ACK_CACHE = 'jarvis-ack';
+let ackClips = [], ackVoice = '', ackPlaying = null, lastAck = -1;
+async function getAcks(){
+  const voiceId = keys.voiceId || document.getElementById('voiceSelect').value, using = model.voice;
+  const voice = [voiceId, using, model.delivery].join('|');
+  if(!voiceId || !keys.eleven || voice === ackVoice) return;
+  ackVoice = voice; ackClips = [];
+  try{
+    const store = window.caches ? await caches.open(ACK_CACHE) : null;
+    const address = n => `${location.origin}/jarvis-ack/${encodeURIComponent(voice)}/${n}`;
+    if(store) for(const old of await store.keys()) if(!ACKS.some((_, n) => old.url === new Request(address(n)).url)) await store.delete(old);
+    for(let n = 0; n < ACKS.length; n++){
+      let res = store && await store.match(address(n));
+      if(!res){
+        res = await fetchWithTimeout(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'xi-api-key': keys.eleven, 'Accept': 'audio/mpeg' },
+          body: JSON.stringify({ text: ACKS[n], model_id: using, voice_settings: { stability: Number(model.delivery), similarity_boost: 0.75 } })
+        }, 20000);
+        if(!res.ok) throw new Error(`ElevenLabs error ${res.status}`);
+        spend({ voice: ACKS[n].length * (VOICE_PRICE[using] || 0) / 1000 }, `Recording "${ACKS[n]}" (one time)`, `${modelName(using)}: ${ACKS[n].length} characters`);
+        const bytes = await res.arrayBuffer();
+        res = new Response(bytes, { headers: { 'Content-Type': 'audio/mpeg' } });
+        if(store) await store.put(address(n), res.clone());
+      }
+      const clip = await audioCtx.decodeAudioData(await res.arrayBuffer());
+      if(voice !== ackVoice) return;
+      ackClips.push(clip);
+    }
+  }catch(e){ if(voice === ackVoice) ackVoice = ''; log(`Could not record "Yes, Sir?": ${e.message}. Using a soft tone for now.`, 'warn'); }
+}
+function stopAck(){ if(ackPlaying) ackPlaying(); }
+function playAck(){
+  getAcks();   // in case the voice was changed
+  return new Promise(resolve=>{
+    let src, length;
+    const done = ()=>{ if(ackPlaying !== done) return; ackPlaying = null; clearTimeout(timer); try{ src.stop(); }catch(e){} if(!voiceNow) visualOff(); resolve(); };
+    const at = audioCtx.currentTime + 0.02;
+    visualOn();
+    if(ackClips.length && state.autoSpeak){
+      let n; do n = Math.floor(Math.random() * ackClips.length); while(ackClips.length > 1 && n === lastAck);
+      lastAck = n;
+      setCaption(ACKS[n], false);
+      const span = speechSpan(ackClips[n]); length = span.length;
+      src = audioCtx.createBufferSource(); src.buffer = ackClips[n]; src.connect(analyser);
+      src.start(at, span.from, span.length);
+    }else{
+      length = 0.18;
+      const soft = audioCtx.createGain(); soft.gain.setValueAtTime(0, at); soft.gain.linearRampToValueAtTime(0.12, at + 0.03); soft.gain.linearRampToValueAtTime(0, at + length);
+      src = audioCtx.createOscillator(); src.frequency.value = 660; src.connect(soft); soft.connect(analyser); src.start(at); src.stop(at + length);
+    }
+    ackPlaying = done;
+    const timer = setTimeout(done, length * 1000 + 60);
+  });
+}
+{
+  const toggle = document.getElementById('wakeToggle'), pick = document.getElementById('wakeLevel');
+  toggle.classList.toggle('on', wakeOn);
+  toggle.onclick = ()=>{
+    wakeOn = !wakeOn; toggle.classList.toggle('on', wakeOn);
+    try{ localStorage.setItem(WAKE, wakeOn ? '1' : '0'); }catch(e){}
+    if(wakeOn) startHands(); else { stopHands(); wakeMsg(''); }
+  };
+  WAKE_LEVELS.forEach(([id, label]) => pick.add(new Option(label, id, false, id === wakeLevel)));
+  pick.onchange = ()=>{ wakeLevel = pick.value; try{ localStorage.setItem(WAKE_LEVEL, wakeLevel); }catch(e){} };
 }
 
 // Hold-to-talk: press and hold the mic to speak, release to submit.
