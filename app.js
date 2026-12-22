@@ -1,5 +1,28 @@
 'use strict';
-const MODEL = "claude-sonnet-5";
+
+// ---------- models ----------
+// To add a model later, add a line here: [model ID, name shown in Settings].
+// The first entry in each list is the default.
+const MODELS = {
+  claude: { select: 'claudeModel', saveAs: 'jarvis_model_claude', options: [
+    ['claude-sonnet-5', 'Sonnet 5 (default)'],
+    ['claude-sonnet-5-6', 'Sonnet 5.6 (newer, same price)'],
+    ['claude-haiku-5-5', 'Haiku 5.5 (fastest, cheapest)'],
+    ['claude-opus-5-6', 'Opus 5.6 (more capable, 2x price)'],
+    ['claude-fable-5-2', 'Fable 5.2 (deepest reasoning, 4x price)']
+  ]},
+  speech: { select: 'speechModel', saveAs: 'jarvis_model_speech', options: [
+    ['scribe_v2', 'Scribe v2 (default)'],
+    ['scribe_v3', 'Scribe v3 (newer, more accurate)']
+  ]},
+  voice: { select: 'voiceModel', saveAs: 'jarvis_model_voice', options: [
+    ['eleven_multilingual_v2', 'Multilingual v2 (default)'],
+    ['eleven_v4_turbo', 'v4 Turbo (expressive, fast)'],
+    ['eleven_v4', 'v4 (highest quality)'],
+    ['eleven_flash_v2_5', 'Flash v2.5 (fast, cheapest)']
+  ]}
+};
+const model = {};   // the model IDs in use: model.claude, model.speech, model.voice
 
 // Keys are held in memory only while unlocked. On disk they exist only inside
 // an encrypted vault (see "passcode vault" below).
@@ -188,6 +211,20 @@ document.getElementById('saveInstructionsBtn').onclick = async ()=>{
   catch(e){ log(`Could not save instructions: ${e.message}`, 'warn'); }
 };
 
+// ---------- model menus ----------
+for(const [name, m] of Object.entries(MODELS)){
+  const saved = localStorage.getItem(m.saveAs);
+  // ignore a saved model that is no longer on the list
+  model[name] = m.options.some(o => o[0] === saved) ? saved : m.options[0][0];
+  const select = document.getElementById(m.select);
+  m.options.forEach(([id, label]) => select.add(new Option(label, id, false, id === model[name])));
+  select.onchange = ()=>{
+    model[name] = select.value;
+    try{ localStorage.setItem(m.saveAs, select.value); }catch(e){}
+    log(`Model changed to ${select.value}.`, 'ok');
+  };
+}
+
 // ---------- quick chips ----------
 function renderChips(){
   els.chips.replaceChildren();
@@ -215,7 +252,9 @@ async function callClaude(userText){
   if(!keys.anthropic) throw new Error('No Anthropic API key set — add one in Settings (⚙)');
   const base = keys.baseInstructions ? keys.baseInstructions.trim() + "\n\n" : "";
   const body = {
-    model: MODEL, max_tokens: 700, system: base + SYSTEM,
+    model: model.claude,
+    max_tokens: 4000,   // includes the model's own thinking, so it must be well above the reply length
+    system: base + SYSTEM,
     // Automatic prompt caching: Anthropic caches everything up through the
     // last cacheable block (here, the system prompt) and reuses it on the
     // next request instead of reprocessing it — cheaper and faster once the
@@ -248,7 +287,11 @@ async function callClaude(userText){
   if(u.cache_read_input_tokens || u.cache_creation_input_tokens){
     log(`Cache: ${u.cache_read_input_tokens||0} read, ${u.cache_creation_input_tokens||0} written, ${u.input_tokens||0} fresh.`, 'ok');
   }
-  return data.content.filter(b=>b.type==='text').map(b=>b.text).join('\n').trim() || "(no response)";
+  // With web lookup one sentence can arrive in several pieces: join pieces directly,
+  // and only add a space where a search happened in between.
+  const reply = data.content.map(b => b.type === 'text' ? b.text : ' ').join('').replace(/ {2,}/g, ' ').trim();
+  if(!reply) throw new Error('Claude returned an empty reply. Try again, or pick another model in Settings.');
+  return reply;
 }
 
 async function handleSend(){
@@ -318,7 +361,7 @@ async function openMic(){
 async function transcribe(blob){
   const form = new FormData();
   form.append('file', blob, blob.type.includes('mp4') ? 'speech.mp4' : 'speech.webm');
-  form.append('model_id', 'scribe_v2');
+  form.append('model_id', model.speech);
   form.append('language_code', 'en');          // no language guessing on short clips
   form.append('tag_audio_events', 'false');    // no "(click)" style tags
   form.append('no_verbatim', 'true');          // drops filler words and false starts
@@ -391,6 +434,7 @@ async function endListening(){
     log(`Transcription failed: ${err.message}`, 'warn');
     if(id === holdId) setCaption(err.status === 401 || err.status === 403
       ? 'ElevenLabs refused the key. Check that it is correct and has Speech to Text access.'
+      : err.status ? 'ElevenLabs could not transcribe that. If you changed the speech model, try the other one in Settings.'
       : 'Transcription failed. Check your connection and try again.', false);
   }finally{ els.micBtn.disabled = false; }
 }
@@ -865,7 +909,7 @@ async function speak(text){
       },
       body: JSON.stringify({
         text: cleanText,
-        model_id: "eleven_multilingual_v2",
+        model_id: model.voice,
         voice_settings: { stability: 0.5, similarity_boost: 0.75 }
       })
     }, 20000);
@@ -878,7 +922,9 @@ async function speak(text){
     await playAudioBlob(blob);
     log('Playing ElevenLabs audio.', 'ok');
   }catch(err){
-    if(id === speakId) log(`Voice failed, so this reply is text only: ${err.message}`, 'warn');
+    if(id !== speakId) return;
+    log(`Voice failed, so this reply is text only: ${err.message}`, 'warn');
+    setCaption(`${text}\n\n(No voice: ElevenLabs couldn't play this. If you changed the voice model, try another in Settings.)`, false);
   }
 }
 
@@ -930,7 +976,7 @@ document.getElementById('voiceSelect').addEventListener('change', (e)=>{
 // ---------- init ----------
 renderChips();
 log('JARVIS console initialized.');
-log(`Model: ${MODEL}`);
+log(`Models: ${model.claude}, ${model.speech}, ${model.voice}`);
 log('Voice: ElevenLabs, in and out.');
 
 // Remove data left behind by features that no longer exist.

@@ -63,6 +63,7 @@
     text-align:center;font-size:13.5px;line-height:1.5;color:var(--text);
     padding:0 8px;flex-shrink:0;
   }
+  .caption{white-space:pre-line;}
   .caption.pending{color:var(--dim);font-style:italic;}
   .caption.hidden-text{display:none;}
 
@@ -94,6 +95,10 @@
     font-family:var(--mono);font-size:9.5px;padding:5px 9px;border:1px solid var(--border);
     border-radius:12px;color:var(--dim);cursor:pointer;background:var(--panel-2);
   }
+
+  .pick{display:block;font-size:13px;margin:10px 0 6px;}
+  .pick-select{width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:11px 10px;font-family:var(--sans);font-size:14px;outline:none;}
+  .pick-select:focus{border-color:var(--violet);}
 
   /* ---------- passcode lock ---------- */
   .lock{position:fixed;inset:0;z-index:30;display:none;align-items:center;justify-content:center;background:rgba(5,4,13,.82);padding:20px;}
@@ -197,6 +202,14 @@
       <option value="21m00Tcm4TlvDq8ikWAM">Rachel (default)</option>
     </select>
     <button class="action" id="listVoicesBtn">🔍 REFRESH MY VOICES</button>
+
+    <h3>MODELS</h3>
+    <label class="pick" for="claudeModel">Claude answers</label>
+    <select class="pick-select" id="claudeModel"></select>
+    <label class="pick" for="speechModel">Understanding your speech</label>
+    <select class="pick-select" id="speechModel"></select>
+    <label class="pick" for="voiceModel">JARVIS's voice</label>
+    <select class="pick-select" id="voiceModel"></select>
 
     <h3>DISPLAY</h3>
     <div class="toggle-row"><span>SHOW RESPONSE TEXT</span><div class="switch on" id="textVisToggle"></div></div>
