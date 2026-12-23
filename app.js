@@ -119,6 +119,16 @@ const SERVICES = {   // name: [address without a relay, relay address, whose key
   voices: ['https://api.elevenlabs.io/v1/voices', '/voices'],
   status: ['', '/status']
 };
+// The relay only accepts requests signed within the last two minutes. A phone's own clock can be hours out
+// (a VPN or a manual setting can do it), so take the time from the website JARVIS is loaded from instead.
+let clockGap = 0;   // milliseconds to add to the phone's clock
+async function setClock(){
+  const sent = Date.now(), res = await inTime(fetch('index.html', { method: 'HEAD', cache: 'no-store' }), 5000);
+  const real = Date.parse(res.headers.get('date') || '');
+  if(!real) throw new Error('no time given');
+  clockGap = real + 500 - (sent + Date.now()) / 2;   // the header is in whole seconds
+  if(Math.abs(clockGap) > 60000) log(`This phone's clock is off by ${Math.round(Math.abs(clockGap) / 60000)} min. JARVIS is correcting for it.`);
+}
 async function getPhoneKey(create){
   if(phoneKey) return phoneKey;
   let kept = await sessionStore(s => s.get('phone'));
@@ -129,7 +139,7 @@ async function getPhoneKey(create){
   return phoneKey = kept || null;
 }
 // Calls Claude or ElevenLabs, through the relay if there is one.
-async function call(name, { method = 'POST', headers = {}, body, signal, arg = '', seconds } = {}){
+async function call(name, { method = 'POST', headers = {}, body, signal, arg = '', seconds } = {}, again){
   const [direct, relayed] = SERVICES[name];
   if(!RELAY){
     const key = name === 'claude' ? { 'x-api-key': keys.anthropic, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' } : { 'xi-api-key': keys.eleven };
@@ -139,12 +149,17 @@ async function call(name, { method = 'POST', headers = {}, body, signal, arg = '
   const secret = keys.relay.secret, key = await getPhoneKey(false);
   if(!key) throw new Error("This phone's relay key is missing. Set it up again in Settings");
   if(body instanceof FormData){ const packed = new Response(body); headers = { ...headers, 'Content-Type': packed.headers.get('content-type') }; body = await packed.arrayBuffer(); }
-  const path = relayed + arg, time = String(Math.floor(Date.now() / 1000)), nonce = url64(crypto.getRandomValues(new Uint8Array(18)));
+  const path = relayed + arg, time = String(Math.floor((Date.now() + clockGap) / 1000)), nonce = url64(crypto.getRandomValues(new Uint8Array(18)));
   const bytes = body === undefined ? new Uint8Array(0) : typeof body === 'string' ? new TextEncoder().encode(body) : body;
   const print = url64(await crypto.subtle.digest('SHA-256', bytes));
   const sign = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key.privateKey, new TextEncoder().encode([method, path, time, nonce, print].join('\n')));
-  return fetch(RELAY + path, { method, signal, body: body === undefined ? undefined : bytes, headers: { ...headers,
+  const res = await fetch(RELAY + path, { method, signal, body: body === undefined ? undefined : bytes, headers: { ...headers,
     'x-jarvis-secret': secret, 'x-jarvis-time': time, 'x-jarvis-nonce': nonce, 'x-jarvis-sign': url64(sign), ...(seconds ? { 'x-jarvis-seconds': seconds.toFixed(1) } : {}) } });
+  if(res.status === 401 && !again && /clock/.test(await res.clone().text().catch(()=> ''))){   // refused before anything was spent
+    try{ await setClock(); }catch(e){ return res; }
+    return call(name, { method, headers, body, signal, arg, seconds }, true);
+  }
+  return res;
 }
 async function failure(res, who){   // a readable error: the relay explains itself in plain words
   const why = (await res.text().catch(()=> '')).slice(0, 200);
@@ -370,6 +385,7 @@ function afterUnlock(){
   fillSettings();
   if(!hasClaude()){ setCaption(RELAY ? 'Connect JARVIS to your relay in Settings (⚙) to get started.' : 'Add your Anthropic API key in Settings (⚙) to get started.', true); openDrawer(); }
   else setCaption('JARVIS online. Hold the mic, or type a question below.', true);
+  if(RELAY) setClock().catch(()=>{});
   if(hasVoice()) listVoices();
   if(canLive()) getPass().catch(()=>{});
   startHands();
