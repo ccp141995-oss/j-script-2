@@ -102,11 +102,62 @@ async function unsealed(v, passcode){   // throws if the passcode is wrong or th
   const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv) }, key, unb64(v.data));
   return { key, salt, contents: JSON.parse(new TextDecoder().decode(plain)) };
 }
+// ---------- the relay ----------
+// With a relay set up (its address is in index.html), the API keys live there and never on this phone.
+// Each request is signed two ways: with a key this browser can use but not read out, and with a secret
+// from the vault, which is only available while JARVIS is unlocked.
+const RELAY = (()=>{ const m = document.querySelector('meta[name="jarvis-relay"]'), url = m ? m.content.trim().replace(/\/+$/, '') : ''; return /^https:\/\/[a-z0-9.-]+$/i.test(url) ? url : ''; })();
+let phoneKey = null;
+const hasClaude = ()=> RELAY ? !!(keys.relay && keys.relay.on) : !!keys.anthropic;
+const hasVoice = ()=> RELAY ? !!(keys.relay && keys.relay.on) : !!keys.eleven;
+const url64 = data => b64(new Uint8Array(data)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const SERVICES = {   // name: [address without a relay, relay address, whose key]
+  claude: ['https://api.anthropic.com/v1/messages', '/claude'],
+  speak:  ['https://api.elevenlabs.io/v1/text-to-speech/', '/speak/'],
+  hear:   ['https://api.elevenlabs.io/v1/speech-to-text', '/hear'],
+  pass:   ['https://api.elevenlabs.io/v1/single-use-token/realtime_scribe', '/pass'],
+  voices: ['https://api.elevenlabs.io/v1/voices', '/voices'],
+  status: ['', '/status']
+};
+async function getPhoneKey(create){
+  if(phoneKey) return phoneKey;
+  let kept = await sessionStore(s => s.get('phone'));
+  if(!kept && create){
+    kept = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);   // false: can't be read out
+    await sessionStore(s => s.put(kept, 'phone'));
+  }
+  return phoneKey = kept || null;
+}
+// Calls Claude or ElevenLabs, through the relay if there is one.
+async function call(name, { method = 'POST', headers = {}, body, signal, arg = '', seconds } = {}){
+  const [direct, relayed] = SERVICES[name];
+  if(!RELAY){
+    const key = name === 'claude' ? { 'x-api-key': keys.anthropic, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' } : { 'xi-api-key': keys.eleven };
+    return fetch(direct + arg, { method, headers: { ...headers, ...key }, body, signal });
+  }
+  if(!keys.relay) throw new Error('This phone is not set up with the relay yet. See Settings');
+  const secret = keys.relay.secret, key = await getPhoneKey(false);
+  if(!key) throw new Error("This phone's relay key is missing. Set it up again in Settings");
+  if(body instanceof FormData){ const packed = new Response(body); headers = { ...headers, 'Content-Type': packed.headers.get('content-type') }; body = await packed.arrayBuffer(); }
+  const path = relayed + arg, time = String(Math.floor(Date.now() / 1000)), nonce = url64(crypto.getRandomValues(new Uint8Array(18)));
+  const bytes = body === undefined ? new Uint8Array(0) : typeof body === 'string' ? new TextEncoder().encode(body) : body;
+  const print = url64(await crypto.subtle.digest('SHA-256', bytes));
+  const sign = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key.privateKey, new TextEncoder().encode([method, path, time, nonce, print].join('\n')));
+  return fetch(RELAY + path, { method, signal, body: body === undefined ? undefined : bytes, headers: { ...headers,
+    'x-jarvis-secret': secret, 'x-jarvis-time': time, 'x-jarvis-nonce': nonce, 'x-jarvis-sign': url64(sign), ...(seconds ? { 'x-jarvis-seconds': seconds.toFixed(1) } : {}) } });
+}
+async function failure(res, who){   // a readable error: the relay explains itself in plain words
+  const why = (await res.text().catch(()=> '')).slice(0, 200);
+  const err = new Error(res.headers.get('x-jarvis-relay') ? why : `${who} error ${res.status}: ${why}`);
+  err.status = res.status;
+  return err;
+}
+
 let lastSave = Promise.resolve();
 function saveVault(){
   if(!vaultKey) return Promise.reject(new Error('JARVIS is locked'));
   // Take the snapshot now, then write one at a time so an older save can't land on top of a newer one.
-  const contents = JSON.parse(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, baseInstructions: keys.baseInstructions, memories, discussions, traits }));
+  const contents = JSON.parse(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, relay: keys.relay, baseInstructions: keys.baseInstructions, memories, discussions, traits }));
   const key = vaultKey, salt = vaultSalt;
   const save = lastSave.catch(()=>{}).then(async ()=> localStorage.setItem(VAULT, await sealed(contents, key, salt)));
   lastSave = save;
@@ -124,7 +175,7 @@ async function openVault(passcode){
   useVault(key, salt, contents);
 }
 function useVault(key, salt, d){
-  keys.anthropic = d.anthropic || ''; keys.eleven = d.eleven || ''; keys.baseInstructions = d.baseInstructions || '';
+  keys.anthropic = d.anthropic || ''; keys.eleven = d.eleven || ''; keys.relay = d.relay || null; keys.baseInstructions = d.baseInstructions || '';
   memories = Array.isArray(d.memories) ? d.memories : [];
   discussions = Array.isArray(d.discussions) ? d.discussions : [];
   traits = Array.isArray(d.traits) ? d.traits : [];
@@ -280,6 +331,7 @@ function fillSettings(){
   baseInstructionsInput.value = keys.baseInstructions;
   renderMemories();
   drawFinger();
+  drawRelay();
 }
 function showLock(mode, askFinger){
   lockMode = mode;
@@ -302,7 +354,7 @@ function showLock(mode, askFinger){
 }
 function lockNow(askFinger){
   if(!vaultKey) return;
-  keys.anthropic = keys.eleven = keys.baseInstructions = ''; memories = []; discussions = []; traits = []; notices = []; heard = []; renderHeard();
+  keys.anthropic = keys.eleven = keys.baseInstructions = ''; keys.relay = null; phoneKey = null; memories = []; discussions = []; traits = []; notices = []; heard = []; renderHeard();
   vaultKey = vaultSalt = null; state.locked = true; costs = []; renderCosts();
   endSession(); keepAwake(); liveToken = null;
   fillSettings(); els.input.value = '';
@@ -316,9 +368,9 @@ function afterUnlock(){
   lockUi.lock.classList.remove('on');
   lockUi.lockPass.value = lockUi.lockPass2.value = '';
   fillSettings();
-  if(!keys.anthropic){ setCaption('Add your Anthropic API key in Settings (⚙) to get started.', true); openDrawer(); }
+  if(!hasClaude()){ setCaption(RELAY ? 'Connect JARVIS to your relay in Settings (⚙) to get started.' : 'Add your Anthropic API key in Settings (⚙) to get started.', true); openDrawer(); }
   else setCaption('JARVIS online. Hold the mic, or type a question below.', true);
-  if(keys.eleven) listVoices();
+  if(hasVoice()) listVoices();
   if(canLive()) getPass().catch(()=>{});
   startHands();
 }
@@ -394,7 +446,7 @@ lockUi.lockForgot.onclick = ()=>{
     return;
   }
   if(fingerAsk) fingerAsk.abort();
-  localStorage.removeItem(VAULT); localStorage.removeItem(FINGER); localStorage.removeItem(SPEND); spendDays = {}; endSession();
+  localStorage.removeItem(VAULT); localStorage.removeItem(FINGER); localStorage.removeItem(SPEND); spendDays = {}; endSession(); phoneKey = null; sessionStore(s => s.delete('phone')).catch(()=>{});
   if(window.caches) caches.delete(ACK_CACHE);
   showLock('create');
 };
@@ -448,8 +500,53 @@ document.getElementById('saveKeysBtn').onclick = async ()=>{
   liveToken = null; liveFails = 0;
   try{ await saveVault(); log('Keys saved and encrypted.', 'ok'); }
   catch(e){ log(`Could not save keys: ${e.message}`, 'warn'); setCaption('Your keys could not be saved on this device.', false); }
-  if(keys.eleven) listVoices();
+  if(hasVoice()) listVoices();
   closeDrawer();
+};
+// ---------- relay setup ----------
+const relayMsg = text => { document.getElementById('relayMsg').textContent = text; };
+function drawRelay(){
+  document.getElementById('relayBox').hidden = !RELAY;
+  document.getElementById('keysBox').hidden = !!RELAY;
+  const box = document.getElementById('relayCode');
+  if(state.locked){ box.value = ''; box.hidden = true; relayMsg(''); return; }
+  document.getElementById('relayState').textContent = keys.relay && keys.relay.on ? 'Connected. Your API keys are on the relay, not on this phone.' : 'Not connected yet.';
+}
+document.getElementById('relayCodeBtn').onclick = async ()=>{
+  const locker = vaultKey, box = document.getElementById('relayCode');
+  try{
+    if(!keys.relay || !(await getPhoneKey(false))){
+      keys.relay = { secret: url64(crypto.getRandomValues(new Uint8Array(32))), on: false };
+      await saveVault();
+    }
+    const secret = keys.relay.secret, pair = await getPhoneKey(true);
+    const code = ['j1', url64(await crypto.subtle.exportKey('raw', pair.publicKey)), url64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret)))].join('.');
+    if(vaultKey !== locker) return;
+    box.value = code; box.hidden = false;
+    let copied = false;
+    try{ await navigator.clipboard.writeText(code); copied = true; }catch(e){ box.select(); }
+    relayMsg(`${copied ? 'Copied. ' : ''}Paste it into Cloudflare as a secret named DEVICES. It can't be used without this phone.`);
+  }catch(e){ relayMsg(`Could not make a code: ${e.message}`); }
+};
+document.getElementById('relayTestBtn').onclick = async ()=>{
+  const locker = vaultKey;
+  if(!keys.relay){ relayMsg("Get this phone's code first."); return; }
+  relayMsg('Checking…');
+  try{
+    const res = await inTime(call('status', { method: 'GET' }), 15000);
+    if(!res.ok) throw await failure(res, 'Relay');
+    const s = await res.json();
+    if(vaultKey !== locker) return;
+    if(!s.claude || !s.eleven){ relayMsg(`The relay knows this phone, but is missing ${[!s.claude && 'ANTHROPIC_KEY', !s.eleven && 'ELEVEN_KEY'].filter(Boolean).join(' and ')}.`); return; }
+    const first = !keys.relay.on;
+    keys.relay.on = true;
+    keys.anthropic = keys.eleven = anthropicKeyInput.value = elevenKeyInput.value = '';   // nothing to steal from this phone any more
+    liveToken = null; liveFails = 0;
+    await saveVault();
+    drawRelay();
+    relayMsg(`Working. $${s.spent.toFixed(2)} of today's $${s.limit.toFixed(2)} limit used.${first ? ' Any old keys on this phone have been erased.' : ''}`);
+    if(first){ listVoices(); startHands(); setCaption('JARVIS online. Hold the mic, or type a question below.', true); }
+  }catch(e){ if(vaultKey === locker) relayMsg(/fetch/i.test(e.message) ? 'Could not reach the relay. Check the address and your connection.' : e.message); }
 };
 document.getElementById('saveInstructionsBtn').onclick = async ()=>{
   keys.baseInstructions = baseInstructionsInput.value.trim();
@@ -658,7 +755,7 @@ function renderCosts(){
 
 // Streams one reply from Claude. Returns { text, calls }.
 async function callClaude({ system, messages, tools, abort, onText, onPause, onTool, onSearch, onSources, label }){
-  if(!keys.anthropic) throw new Error('No Anthropic API key set. Add one in Settings (⚙)');
+  if(!hasClaude()) throw new Error(RELAY ? 'JARVIS is not connected to the relay yet. See Settings (⚙)' : 'No Anthropic API key set. Add one in Settings (⚙)');
   const using = model.claude, body = JSON.stringify({
       model: using,
       max_tokens: 4000,                    // includes the model's own thinking
@@ -671,25 +768,19 @@ async function callClaude({ system, messages, tools, abort, onText, onPause, onT
   let counted = false, written = 0, lookups = 0;
   const count = u =>{ for(const k in u) if(u[k] != null) usage[k] = u[k]; };
   const TOKEN = 3.5;   // characters per token, roughly
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': keys.anthropic,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true'   // required for calls made straight from a browser
-    },
+  const res = await call('claude', {
+    headers: { 'Content-Type': 'application/json' },
     body, signal: abort.signal
   }).catch(err=>{
     if(abort.signal.aborted) spendClaude(using, { input_tokens: Math.round(body.length / TOKEN) }, label, true);
     throw err;
   });
-  if(!res.ok) throw new Error(`API error ${res.status}: ${(await res.text().catch(()=>'')).slice(0,200)}`);
+  if(!res.ok) throw await failure(res, 'API');
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   const calls = [];
-  let buffer = '', reply = '', needSpace = false, stop = '', call = null, lookup = null;
+  let buffer = '', reply = '', needSpace = false, stop = '', tool = null, lookup = null;
   const handle = (ev)=>{
     if(ev.type === 'message_start' && ev.message) count(ev.message.usage);
     if(ev.type === 'message_delta' && ev.usage){ count(ev.usage); counted = true; }
@@ -698,19 +789,19 @@ async function callClaude({ system, messages, tools, abort, onText, onPause, onT
       // Claude paused to think, search or hand off, so what it wrote so far is a finished sentence.
       if(reply.trim() && !needSpace && !/[.!?…:]["')\]”’]*\s*$/.test(reply)){ reply = reply.trimEnd() + '.'; onText('.', reply); }
       needSpace = true;
-      if(ev.content_block.type === 'tool_use') call = { name: ev.content_block.name, json: '' };
+      if(ev.content_block.type === 'tool_use') tool = { name: ev.content_block.name, json: '' };
       if(ev.content_block.type === 'server_tool_use') { lookup = { json: '' }; lookups++; }
       if(ev.content_block.type === 'web_search_tool_result' && onSources && Array.isArray(ev.content_block.content)) onSources(ev.content_block.content.map(x => x.url));
       if(ev.content_block.type.endsWith('tool_use') && onPause) onPause(ev.content_block.type);
-      if(call && onTool) onTool(call.name, reply.trim());
+      if(tool && onTool) onTool(tool.name, reply.trim());
     }
-    else if(ev.type === 'content_block_delta' && ev.delta.type === 'input_json_delta' && call) call.json += ev.delta.partial_json;
+    else if(ev.type === 'content_block_delta' && ev.delta.type === 'input_json_delta' && tool) tool.json += ev.delta.partial_json;
     else if(ev.type === 'content_block_delta' && ev.delta.type === 'input_json_delta' && lookup) lookup.json += ev.delta.partial_json;
     else if(ev.type === 'content_block_stop' && lookup){
       try{ const q = JSON.parse(lookup.json).query; if(q && onSearch) onSearch(String(q)); }catch(e){}
       lookup = null;
     }
-    else if(ev.type === 'content_block_stop' && call){ calls.push({ name: call.name, input: JSON.parse(call.json || '{}') }); call = null; }
+    else if(ev.type === 'content_block_stop' && tool){ calls.push({ name: tool.name, input: JSON.parse(tool.json || '{}') }); tool = null; }
     else if(ev.type === 'content_block_delta' && ev.delta.type === 'text_delta'){
       let t = ev.delta.text;
       if(needSpace && reply && !/\s$/.test(reply) && !/^\s/.test(t)) t = ' ' + t;
@@ -1214,7 +1305,7 @@ const sameWords = text => text.toLowerCase().replace(/[^\p{L}\p{N}\s$%.]/gu, '')
 const draftKey = (req)=> JSON.stringify([model.claude, req.system, req.messages.slice(0, -1), req.tools]);
 function dropDraft(){ if(draft){ draft.abort.abort(); draft = null; renderCosts(); } }
 function startDraft(text){
-  if(!keys.anthropic || state.locked || draftsUsed >= DRAFTS_PER_HOLD || text.split(/\s+/).length < 3) return;
+  if(!hasClaude() || state.locked || draftsUsed >= DRAFTS_PER_HOLD || text.split(/\s+/).length < 3) return;
   if(draft && draft.words === sameWords(text)) return;
   dropDraft(); draftsUsed++;
   const req = talkRequest(text, capture && capture.follow), events = [];
@@ -1348,13 +1439,13 @@ const DRAFT_PAUSE_MS = 350;    // words unchanged for this long: you may have fi
 let liveOn = localStorage.getItem(LIVE) !== '0', liveFails = 0;
 let liveToken = null, live = null, workletReady = null;
 const liveModel = ()=> model.speech === 'scribe_v3' ? 'scribe_v3_live' : 'scribe_v2_realtime';
-const canLive = ()=> liveOn && liveFails < 3 && !!keys.eleven && !state.locked && typeof AudioWorkletNode !== 'undefined';
+const canLive = ()=> liveOn && liveFails < 3 && hasVoice() && !state.locked && typeof AudioWorkletNode !== 'undefined';
 
 // A one-time pass, so your ElevenLabs key never goes into a web address. Fetched ahead to save time.
 function getPass(){
   if(liveToken && Date.now() - liveToken.at < 10 * 60000) return liveToken.pass;
   const t = liveToken = { at: Date.now() };
-  t.pass = fetchWithTimeout('https://api.elevenlabs.io/v1/single-use-token/realtime_scribe', { method: 'POST', headers: { 'xi-api-key': keys.eleven } }, 8000)
+  t.pass = inTime(call('pass'), 8000)
     .then(async res=>{
       if(!res.ok){ if(res.status === 401 || res.status === 403) liveFails = 3; throw new Error(`pass refused (${res.status})`); }
       return (await res.json()).token;
@@ -1485,12 +1576,9 @@ async function transcribe(blob, seconds){
   form.append('language_code', 'en');          // no language guessing on short clips
   form.append('tag_audio_events', 'false');    // no "(click)" style tags
   form.append('no_verbatim', 'true');          // drops filler words and false starts
-  const res = await fetchWithTimeout('https://api.elevenlabs.io/v1/speech-to-text', {
-    method: 'POST', headers: { 'xi-api-key': keys.eleven }, body: form
-  }, 20000);
+  const res = await inTime(call('hear', { body: form, seconds }), 20000);
   if(!res.ok){
-    const err = new Error(`ElevenLabs error ${res.status}: ${(await res.text().catch(()=>'')).slice(0,200)}`);
-    err.status = res.status; throw err;
+    throw await failure(res, 'ElevenLabs');
   }
   spend({ listen: seconds * LISTEN_PRICE }, 'Listening', `${modelName(model.speech)}: ${seconds.toFixed(1)}s of audio`);
   return ((await res.json()).text || '').trim();
@@ -1518,7 +1606,7 @@ function renderHeard(){
 async function startListening(){
   dropCapture();
   if(listening || state.locked) return;
-  if(!keys.eleven){ setCaption('Add your ElevenLabs key in Settings to use the mic.', false); return; }
+  if(!hasVoice()){ setCaption(RELAY ? 'Connect JARVIS to your relay in Settings to use the mic.' : 'Add your ElevenLabs key in Settings to use the mic.', false); return; }
   if(!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) || typeof MediaRecorder === 'undefined'){
     setCaption("This browser can't record audio here. Open JARVIS from its https address in Chrome.", false); return;
   }
@@ -1680,7 +1768,7 @@ function openBox(){
 
 async function startHands(){
   if(!wakeOn || state.locked || document.hidden || handsMic) return;
-  if(!keys.eleven){ wakeMsg('Add your ElevenLabs key first.'); return; }
+  if(!hasVoice()){ wakeMsg(RELAY ? 'Connect to your relay first.' : 'Add your ElevenLabs key first.'); return; }
   const run = ++handsRun, mic = handsMic = { stream: null, node: null, source: null, port: null };
   const current = ()=> run === handsRun && !state.locked;
   try{
@@ -1863,7 +1951,7 @@ let ackClips = [], ackVoice = '', ackPlaying = null, lastAck = -1;
 async function getAcks(){
   const voiceId = keys.voiceId || document.getElementById('voiceSelect').value, using = model.voice;
   const voice = [voiceId, using, model.delivery].join('|');
-  if(!voiceId || !keys.eleven || voice === ackVoice) return;
+  if(!voiceId || !hasVoice() || voice === ackVoice) return;
   ackVoice = voice; ackClips = [];
   try{
     const store = window.caches ? await caches.open(ACK_CACHE) : null;
@@ -1872,10 +1960,10 @@ async function getAcks(){
     for(let n = 0; n < ACKS.length; n++){
       let res = store && await store.match(address(n));
       if(!res){
-        res = await fetchWithTimeout(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json', 'xi-api-key': keys.eleven, 'Accept': 'audio/mpeg' },
+        res = await inTime(call('speak', {
+          arg: encodeURIComponent(voiceId), headers: { 'Content-Type': 'application/json', 'Accept': 'audio/mpeg' },
           body: JSON.stringify({ text: ACKS[n], model_id: using, voice_settings: { stability: Number(model.delivery), similarity_boost: 0.75 } })
-        }, 20000);
+        }), 20000);
         if(!res.ok) throw new Error(`ElevenLabs error ${res.status}`);
         spend({ voice: ACKS[n].length * (VOICE_PRICE[using] || 0) / 1000 }, `Recording "${ACKS[n]}" (one time)`, `${modelName(using)}: ${ACKS[n].length} characters`);
         const bytes = await res.arrayBuffer();
@@ -2352,11 +2440,11 @@ function visualOn(){
 }
 function visualOff(){ clearInterval(visualTimer); visualTimer = null; freqData = null; reactive = false; }
 
-function fetchWithTimeout(url, options, ms){
+function inTime(work, ms){
   const timeout = new Promise((_, reject)=>{
     setTimeout(()=> reject(new Error(`timed out after ${ms/1000}s`)), ms);
   });
-  return Promise.race([fetch(url, options), timeout]);
+  return Promise.race([work, timeout]);
 }
 
 // ---------- Voice output: ElevenLabs only, streamed sentence by sentence ----------
@@ -2408,7 +2496,7 @@ function stopSpeaking(){ if(voiceNow) voiceNow.stop(); }
 
 function startVoice(onFirstSound){
   stopSpeaking();
-  if(!keys.eleven){ log('Add your ElevenLabs key in Settings to hear replies.', 'warn'); return null; }
+  if(!hasVoice()){ log(RELAY ? 'Connect to your relay in Settings to hear replies.' : 'Add your ElevenLabs key in Settings to hear replies.', 'warn'); return null; }
   primeAudio();
   const voiceId = keys.voiceId || document.getElementById('voiceSelect').value;
   const abort = new AbortController();
@@ -2478,12 +2566,12 @@ function startVoice(onFirstSound){
   }
   async function fetchClip(clip, before, after){
     const v4 = model.voice.startsWith('eleven_v4');
-    const send = context => fetchWithTimeout(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'xi-api-key': keys.eleven, 'Accept': 'audio/mpeg' },
+    const send = context => inTime(call('speak', {
+      arg: encodeURIComponent(voiceId),
+      headers: { 'Content-Type': 'application/json', 'Accept': 'audio/mpeg' },
       body: JSON.stringify({ text: clip, model_id: model.voice, voice_settings: { stability: Number(model.delivery), similarity_boost: 0.75 }, ...context }),
       signal: abort.signal
-    }, 20000);
+    }), 20000);
     // The neighbouring words are not spoken; they tell the voice what tone it is in the middle of.
     const context = {}, using = model.voice;
     if(!noContext.has(using)){
@@ -2495,7 +2583,7 @@ function startVoice(onFirstSound){
       res = await send({});
       if(res.ok && !noContext.has(using)){ noContext.add(using); log(`${using} does not accept earlier text, so clips are voiced separately.`); }
     }
-    if(!res.ok) throw new Error(`ElevenLabs error ${res.status}: ${(await res.text().catch(()=>'')).slice(0,200)}`);
+    if(!res.ok) throw await failure(res, 'ElevenLabs');
     charge(using, clip, false);
     return audioCtx.decodeAudioData(await res.arrayBuffer());
   }
@@ -2524,13 +2612,11 @@ function startVoice(onFirstSound){
 async function listVoices(){
   const btn = document.getElementById('listVoicesBtn');
   const select = document.getElementById('voiceSelect');
-  if(!keys.eleven){ log('Add your ElevenLabs key first.', 'warn'); return; }
+  if(!hasVoice()){ log(RELAY ? 'Connect to your relay first.' : 'Add your ElevenLabs key first.', 'warn'); return; }
   btn.disabled = true; btn.textContent = '● CHECKING…';
   log('Fetching your ElevenLabs voices…');
   try{
-    const res = await fetchWithTimeout("https://api.elevenlabs.io/v1/voices", {
-      headers: { "xi-api-key": keys.eleven }
-    }, 15000);
+    const res = await inTime(call('voices', { method: 'GET' }), 15000);
     if(!res.ok) throw new Error(`request failed (${res.status})`);
     const data = await res.json();
     const voices = data.voices || [];

@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://api.anthropic.com https://api.elevenlabs.io wss://api.elevenlabs.io; manifest-src 'self'; worker-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://jarvis-relay.rickbob446.workers.dev wss://api.elevenlabs.io; manifest-src 'self'; worker-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="jarvis-relay" content="https://jarvis-relay.rickbob446.workers.dev">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
 <title>JARVIS Console</title>
@@ -179,6 +180,7 @@
   #costSum small{ display:block; opacity:.7; }
   #heardLog div, #costLog div{ margin-bottom:8px; overflow-wrap:anywhere; }
   #heardLog small, #costLog small{ display:block; opacity:.6; }
+  .code{width:100%;box-sizing:border-box;margin-top:8px;background:var(--panel-2);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--mono);font-size:12px;}
 </style>
 </head>
 <body>
@@ -209,13 +211,22 @@
   <div class="drawer" id="drawer">
     <div class="drawer-handle"></div>
 
-    <h3>API KEYS</h3>
+    <h3>ACCESS</h3>
+    <div id="keysBox">
     <p style="font-size:11px;color:var(--dim);margin:0 0 8px;line-height:1.5;">
       Encrypted on this device with your passcode. Only sent to Anthropic and ElevenLabs.
     </p>
     <input id="anthropicKey" type="password" placeholder="Anthropic API key (sk-ant-…)" style="margin-bottom:8px;">
     <input id="elevenKey" type="password" placeholder="ElevenLabs API key (voice in and out)">
     <button class="action" id="saveKeysBtn">💾 SAVE KEYS</button>
+    </div>
+    <div id="relayBox" hidden>
+      <p class="note" id="relayState"></p>
+      <button class="action" id="relayCodeBtn">COPY THIS PHONE'S CODE</button>
+      <textarea id="relayCode" class="code" rows="4" readonly hidden aria-label="This phone's relay code"></textarea>
+      <button class="action" id="relayTestBtn">CHECK CONNECTION</button>
+      <p class="note" id="relayMsg" aria-live="polite"></p>
+    </div>
     <button class="action" id="changePassBtn">CHANGE PASSCODE</button>
     <button class="action" id="fingerBtn">TURN ON FINGERPRINT UNLOCK</button>
     <label class="pick" for="stayPick">Ask me to sign in after</label>
