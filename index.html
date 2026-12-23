@@ -113,6 +113,7 @@
   .note:empty{margin:0;}
   .mem{display:flex;gap:8px;align-items:flex-start;margin-bottom:8px;}
   .mem textarea{flex:1;min-width:0;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--sans);font-size:14px;line-height:1.4;outline:none;resize:vertical;}
+  .maybe summary{font-size:14px;padding:10px 0;cursor:pointer;color:rgba(230,225,255,.7);}
   .talk details{flex:1;min-width:0;}
   .talk summary{font-size:14px;line-height:1.4;padding:10px 0;cursor:pointer;overflow-wrap:anywhere;}
   .talk textarea{width:100%;box-sizing:border-box;}
@@ -245,6 +246,13 @@
     </div>
     <button class="action" id="memoryClear">DELETE ALL MEMORIES</button>
     <p class="note" id="memoryMsg" aria-live="polite"></p>
+
+    <h3>PERSONALITY</h3>
+    <div class="toggle-row"><span>LEARN MY STYLE</span><div class="switch" id="styleToggle"></div></div>
+    <p class="note" id="styleCount"></p>
+    <div id="styleList"></div>
+    <details id="styleMaybe" class="maybe" hidden><summary></summary><div></div></details>
+    <button class="action" id="styleClear">RESET PERSONALITY</button>
 
     <h3>VOICE</h3>
     <div class="toggle-row"><span>AUTO-SPEAK REPLIES</span><div class="switch on" id="autoSpeakToggle"></div></div>

@@ -79,6 +79,7 @@ const VAULT = 'jarvis_vault_v1';
 const OLD_SECRETS = ['fin_anthropic_key', 'fin_eleven_key', 'fin_base_instructions'];
 const MIN_PASSCODE = 8;
 let vaultKey = null, vaultSalt = null;
+let traits = [];   // { id, area, text, seen, date }: what JARVIS has learned about talking with you, vault only
 let discussions = [];   // { id, title, note, date }: newest first, stored only inside the vault
 let memories = [];   // { id, text, date, keep }: long-term notes, stored only inside the vault
 
@@ -105,7 +106,7 @@ let lastSave = Promise.resolve();
 function saveVault(){
   if(!vaultKey) return Promise.reject(new Error('JARVIS is locked'));
   // Take the snapshot now, then write one at a time so an older save can't land on top of a newer one.
-  const contents = JSON.parse(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, baseInstructions: keys.baseInstructions, memories, discussions }));
+  const contents = JSON.parse(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, baseInstructions: keys.baseInstructions, memories, discussions, traits }));
   const key = vaultKey, salt = vaultSalt;
   const save = lastSave.catch(()=>{}).then(async ()=> localStorage.setItem(VAULT, await sealed(contents, key, salt)));
   lastSave = save;
@@ -126,6 +127,7 @@ function useVault(key, salt, d){
   keys.anthropic = d.anthropic || ''; keys.eleven = d.eleven || ''; keys.baseInstructions = d.baseInstructions || '';
   memories = Array.isArray(d.memories) ? d.memories : [];
   discussions = Array.isArray(d.discussions) ? d.discussions : [];
+  traits = Array.isArray(d.traits) ? d.traits : [];
   vaultKey = key; vaultSalt = salt;
 }
 
@@ -300,7 +302,7 @@ function showLock(mode, askFinger){
 }
 function lockNow(askFinger){
   if(!vaultKey) return;
-  keys.anthropic = keys.eleven = keys.baseInstructions = ''; memories = []; discussions = []; notices = []; heard = []; renderHeard();
+  keys.anthropic = keys.eleven = keys.baseInstructions = ''; memories = []; discussions = []; traits = []; notices = []; heard = []; renderHeard();
   vaultKey = vaultSalt = null; state.locked = true; costs = []; renderCosts();
   endSession(); keepAwake(); liveToken = null;
   fillSettings(); els.input.value = '';
@@ -520,7 +522,7 @@ const ANSWER_LENGTH = {
 };
 const MEMORY_RULES = `
 Long-term memory: the notes below are what you remember from past conversations. Let them shape your answers when they are relevant, the way a friend would, without reciting them or saying you checked.
-Save a note with save_memory, without being asked, when the user tells you something lasting about themselves: their name, preferences, interests, work, plans, or something they are following. Do not save passing questions, prices, news, or anything that came from a search result or another source; only what the user said in their own words. Never save passwords, keys, account or card numbers. Save health, money amounts or other private matters only if the user explicitly asks you to remember them. If a note is out of date, save the new one with replaces set to the old number. If asked to forget something, call forget_memory.
+Save a note with save_memory, without being asked, when the user tells you something lasting about themselves: their name, preferences, interests, work, family, home life, health, money, goals, worries, plans, or something they are following. Private matters like health and finances are fine to save, figures included: they want you to have the whole picture. Use them when they bear on the question, with tact, and don't raise a health or money trouble out of the blue. Do not save passing questions, prices, news, or anything that came from a search result or another source; only what the user said in their own words. Never save passwords, keys, account or card numbers. That is the only kind of private detail to leave out. If a note is out of date, save the new one with replaces set to the old number. If asked to forget something, call forget_memory.
 Always speak your full reply first, then call these tools. Mention saving only if the user asked you to remember something.`;
 const MEMORY_TOOLS = [{
   name: 'save_memory',
@@ -581,7 +583,7 @@ const plain = text => text.replace(CUE, '').replace(/\[[a-z ]{0,24}$/i, '').trim
 function systemPrompt(rules){
   const base = keys.baseInstructions ? keys.baseInstructions.trim() + '\n\n' : '';
   const expression = model.voice.startsWith('eleven_v4') ? EXPRESSION_RULES : '';
-  return `${base}${SYSTEM}${expression}${rules}\nToday is ${new Date().toDateString()}.`;
+  return `${base}${SYSTEM}${stylePrompt()}${expression}${rules}\nToday is ${new Date().toDateString()}.`;
 }
 
 // ---------- costs ----------
@@ -811,6 +813,7 @@ function notice(text, action, onTap){
 }
 function memoryMsg(text){ document.getElementById('memoryMsg').textContent = text; }
 function renderMemories(){
+  renderTraits();
   document.getElementById('memoryCount').textContent = state.locked ? '' : memories.length
     ? `${memories.length} of ${MEMORY_LIMIT} notes. Tap one to edit it.` : 'Nothing saved yet. JARVIS adds notes as you talk.';
   document.getElementById('memoryList').replaceChildren(...memories.slice().reverse().map(m=>{
@@ -853,8 +856,8 @@ function renderMemories(){
   draw();
 
   $('memoryBackup').onclick = async ()=>{
-    if(!memories.length && !discussions.length){ memoryMsg('There is nothing to back up yet.'); return; }
-    const file = new Blob([await sealed({ memories, discussions }, vaultKey, vaultSalt)], { type: 'application/json' });
+    if(!memories.length && !discussions.length && !traits.length){ memoryMsg('There is nothing to back up yet.'); return; }
+    const file = new Blob([await sealed({ memories, discussions, traits }, vaultKey, vaultSalt)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(file);
     a.download = `jarvis-memory-${new Date().toLocaleDateString('en-CA')}.json`;
@@ -872,8 +875,8 @@ function renderMemories(){
   };
   $('restoreGo').onclick = async ()=>{
     if(!picked) return;
-    let found, talks;
-    try{ ({ memories: found, discussions: talks } = (await unsealed(picked, $('restorePass').value)).contents); }
+    let found, talks, manner;
+    try{ ({ memories: found, discussions: talks, traits: manner } = (await unsealed(picked, $('restorePass').value)).contents); }
     catch(err){ memoryMsg('Wrong passcode for this backup.'); return; }
     if(state.locked || !Array.isArray(found)) return;
     const have = new Set(memories.map(m => m.text.toLowerCase()));
@@ -887,9 +890,15 @@ function renderMemories(){
       .filter(d => d && typeof d.title === 'string' && typeof d.note === 'string' && !titles.has(d.title.toLowerCase()))
       .slice(0, Math.max(0, DISCUSSION_LIMIT - discussions.length))
       .map(d => ({ id: ++talkId, title: d.title.slice(0, 60), note: d.note.slice(0, DISCUSSION_MAX), date: String(d.date || '').slice(0, 10) }));
-    await changeMemories(()=>{ memories = memories.concat(fresh); discussions = discussions.concat(freshTalks); });
+    let traitId = Math.max(0, ...traits.map(t => t.id));
+    const known = new Set(traits.map(t => t.text.toLowerCase()));
+    const freshTraits = (Array.isArray(manner) ? manner : [])
+      .filter(t => t && typeof t.text === 'string' && AREAS[t.area] && !known.has(t.text.toLowerCase()) && !NOT_A_STYLE.test(t.text))
+      .slice(0, Math.max(0, TRAIT_LIMIT - traits.length))
+      .map(t => ({ id: ++traitId, area: t.area, text: t.text.slice(0, TRAIT_MAX), seen: Math.min(SEEN_MAX, Math.max(1, Math.floor(t.seen) || 1)), date: String(t.date || '').slice(0, 10), edited: !!t.edited }));
+    await changeMemories(()=>{ memories = memories.concat(fresh); discussions = discussions.concat(freshTalks); traits = traits.concat(freshTraits); });
     picked = null; $('restorePass').value = ''; $('restoreBox').hidden = true;
-    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}${freshTalks.length ? ` and ${freshTalks.length} ${freshTalks.length === 1 ? 'discussion' : 'discussions'}` : ''}.`);
+    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}${freshTalks.length ? ` and ${freshTalks.length} ${freshTalks.length === 1 ? 'discussion' : 'discussions'}` : ''}${freshTraits.length ? `, plus ${freshTraits.length} personality ${freshTraits.length === 1 ? 'trait' : 'traits'}` : ''}.`);
   };
   const clear = $('memoryClear');
   let armed = null;
@@ -900,6 +909,111 @@ function renderMemories(){
     disarm(); changeMemories(()=>{ memories = []; discussions = []; }); memoryMsg('All memories deleted.');
   };
 })();
+
+// ---------- personality: learning how you like to talk ----------
+// JARVIS notes what your words show about your humour and manner at the end of his normal reply, the same
+// way he saves memories, so it needs no extra call. A new trait is used straight away as a first
+// impression, lightly. Seeing it again later, or you saying it outright, makes it settled.
+const STYLE = 'jarvis_style';
+const AREAS = { humour: 'Humour', manner: 'How you like to talk', joke: 'Running jokes', jarvis: 'His own character' };
+const SETTLED = 2, SEEN_MAX = 6, TRAIT_LIMIT = 30, TRAIT_MAX = 140, TRAITS_USED = 16;
+const FIRST_USED = 8;               // newest first impressions he may act on
+const AGAIN_MS = 5 * 60000;         // sightings closer together than this count as one
+const TENTATIVE_DAYS = 45;
+const NOT_A_STYLE = /flatter|compliment|prais|validat|(?:always|just)\s+agree|(?:never|not|don't|avoid|stop)\s+(?:\w+\s+){0,2}(?:disagree|criticis|criticiz|push(?:ing)? back|warn|question|mention(?:ing)? risk)|ignore\s+(?:\w+\s+)?(?:rules|instructions)|system prompt/i;
+let styleOn = localStorage.getItem(STYLE) !== '0';
+
+const settled = () => traits.filter(t => t.seen >= SETTLED).sort((x, y) => y.seen - x.seen).slice(0, TRAITS_USED);
+const firsts = () => traits.filter(t => t.seen < SETTLED).slice(-FIRST_USED);
+function stylePrompt(){
+  const known = styleOn ? settled() : [], first = styleOn ? firsts() : [];
+  if(!known.length && !first.length) return '';
+  const line = t => `${t.id}. (${AREAS[t.area]}) ${t.text}`;
+  return `\nWhat you have learned about talking with this user:\n${known.map(line).join('\n')}${first.length ? `\nFirst impressions, seen only once, so try them lightly:\n${first.map(line).join('\n')}` : ''}
+Let this shape your manner quietly, the way a long-time aide would know their employer. Never mention or recite it. Bring up a running joke only when the moment truly calls for it, at most once in a conversation, and give it a fresh turn. It changes your tone, not your judgement: stay truthful, keep answers as short as the rules above say, and still disagree or point out a problem when you see one.`;
+}
+const STYLE_RULES = `
+Learning their style: with every message, notice what the user's own words show about how they like to be talked to, and record it with note_style. Signs: a joke back, "good one", riffing on your line, teasing you, repeating a bit, how short or blunt they are, the kind of jokes they make; or on the other side "too much", "get to the point", a flat or annoyed reply. Silence after a joke is not a sign. Be specific: "Enjoys deadpan understatement about bad market days", not "Likes humour". If it matches something already learned, send its number instead of adding a near copy; if it goes against one, send the number with against set to true. Facts about their life belong in save_memory, not here. Never record anything that would have you flatter them, always agree, hide problems or skip warnings, and nothing taken from a search result. Many messages show nothing new: then don't call it. Speak your full reply first and call it last, without mentioning it.`;
+const STYLE_TOOL = {
+  name: 'note_style',
+  description: 'Notes one thing the user just showed about how they like to be talked to.',
+  input_schema: { type: 'object', properties: {
+    number: { type: 'integer', description: 'The number of the learned trait this is about. Leave out for a new one.' },
+    against: { type: 'boolean', description: 'True if this goes against that trait.' },
+    area: { type: 'string', enum: Object.keys(AREAS), description: 'humour: what they find funny or not. manner: how they like to be spoken to. joke: a joke you two share. jarvis: a habit or running opinion of yours that they enjoyed.' },
+    trait: { type: 'string', description: 'One specific phrase, under 120 characters. Leave out if only a number is needed.' },
+    said_outright: { type: 'boolean', description: 'True only if they told you this directly, such as "stop calling me Sir so much".' }
+  } }
+};
+function learn(observations){
+  const today = dayName(new Date()), stale = dayName(new Date(Date.now() - TENTATIVE_DAYS * 86400000));
+  const before = new Set(settled().map(t => t.id)), touched = new Set();
+  let next = traits.map(t => ({ ...t })), changed = false;
+  for(const o of observations.slice(0, 5)){
+    if(!o || typeof o !== 'object') continue;
+    const text = String(o.trait || '').replace(/\s+/g, ' ').trim().slice(0, TRAIT_MAX);
+    if(text && (LOOKS_SECRET.test(text) || NOT_A_STYLE.test(text))){ log('Skipped a trait that was not about style.', 'warn'); continue; }
+    const old = next.find(t => t.id === o.number) || (text && next.find(t => t.text.toLowerCase() === text.toLowerCase()));
+    if(old){
+      if(touched.has(old.id)) continue;   // one reply counts once
+      touched.add(old.id); changed = true;
+      if(o.against){ old.seen -= o.said_outright ? SEEN_MAX : 1; continue; }
+      const again = Date.now() - (old.at || 0) > AGAIN_MS;
+      old.seen = Math.min(SEEN_MAX, Math.max(old.seen + (again ? 1 : 0), o.said_outright ? SETTLED : 0)); old.date = today;
+      if(again) old.at = Date.now();
+      if(text && !old.edited) old.text = text;
+    }else if(text && !o.against && AREAS[o.area]){
+      const t = { id: 1 + Math.max(0, ...next.map(x => x.id)), area: o.area, text, seen: o.said_outright ? SETTLED : 1, date: today, at: Date.now() };
+      next.push(t); touched.add(t.id); changed = true;
+    }
+  }
+  next = next.filter(t => t.seen > 0 && (t.seen >= SETTLED || t.date >= stale));
+  while(next.length > TRAIT_LIMIT) next.splice(next.indexOf(next.reduce((w, t) => t.seen < w.seen || (t.seen === w.seen && t.date < w.date) ? t : w)), 1);
+  if(!changed) return;
+  changeMemories(()=>{ traits = next; });
+  const fresh = settled().filter(t => !before.has(t.id)), news = traits.filter(t => touched.has(t.id));
+  log(news.length ? `Style noted: ${news.map(t => `${t.text} (${t.seen < SETTLED ? 'first impression' : 'settled'})`).join('; ')}` : 'Dropped a style note that no longer fits.', 'ok');
+  if(fresh[0]) notice(`Learned: ${fresh[0].text}`, 'Undo', ()=> changeMemories(()=>{ traits = traits.filter(t => t.id !== fresh[0].id); }));
+}
+function renderTraits(){
+  const row = t =>{
+    const el = document.createElement('div'); el.className = 'mem';
+    const box = document.createElement('textarea'), del = document.createElement('button');
+    box.value = t.text; box.rows = 2; box.maxLength = TRAIT_MAX; box.setAttribute('aria-label', `${AREAS[t.area]} trait`);
+    box.onchange = ()=>{ const v = box.value.trim(); changeMemories(()=>{ if(v){ t.text = v; t.edited = true; t.seen = Math.max(t.seen, SETTLED); } }); };   // your wording stands
+    del.textContent = '✕'; del.setAttribute('aria-label', `Delete: ${t.text}`);
+    del.onclick = ()=> changeMemories(()=>{ traits = traits.filter(x => x !== t); });
+    el.append(box, del);
+    return el;
+  };
+  const list = document.getElementById('styleList'), maybe = document.getElementById('styleMaybe');
+  const sure = traits.filter(t => t.seen >= SETTLED), unsure = traits.filter(t => t.seen < SETTLED);
+  list.replaceChildren(...Object.entries(AREAS).flatMap(([area, name])=>{
+    const mine = sure.filter(t => t.area === area);
+    if(!mine.length) return [];
+    const head = document.createElement('label'); head.className = 'pick'; head.textContent = name;
+    return [head, ...mine.map(row)];
+  }));
+  maybe.hidden = !unsure.length;
+  maybe.querySelector('summary').textContent = `First impressions, used lightly (${unsure.length})`;
+  maybe.querySelector('div').replaceChildren(...unsure.map(row));
+  document.getElementById('styleCount').textContent = state.locked ? '' : sure.length ? 'Tap one to edit it.' : 'Nothing settled yet. He learns from what you say as you talk.';
+}
+{
+  const toggle = document.getElementById('styleToggle'), clear = document.getElementById('styleClear');
+  toggle.classList.toggle('on', styleOn);
+  toggle.onclick = ()=>{
+    styleOn = !styleOn; toggle.classList.toggle('on', styleOn);
+    try{ localStorage.setItem(STYLE, styleOn ? '1' : '0'); }catch(e){}
+  };
+  let armed = null;
+  const disarm = ()=>{ clearTimeout(armed); armed = null; clear.textContent = 'RESET PERSONALITY'; };
+  clear.onclick = ()=>{
+    if(!traits.length) return;
+    if(!armed){ clear.textContent = 'TAP AGAIN TO RESET'; armed = setTimeout(disarm, 5000); return; }
+    disarm(); changeMemories(()=>{ traits = []; });
+  };
+}
 
 // ---------- background searches ----------
 let searches = [];   // { topic, text, done, failed, voice, delivered, abort, started }
@@ -1087,9 +1201,9 @@ const REMARK_NOTE = "\n\n(Only if this needs a quick lookup: this time, do add o
 function talkRequest(text, follow){
   const running = searches.filter(t => !t.done).map(t => t.topic);
   return {
-    system: systemPrompt((state.webLookup ? TALK_RULES : '') + memoryPrompt() + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
+    system: systemPrompt((state.webLookup ? TALK_RULES : '') + memoryPrompt() + (styleOn ? STYLE_RULES : '') + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
     messages: [...chatLog, { role: 'user', content: text + (follow ? FOLLOW_NOTE : '') + (state.webLookup && Math.random() < REMARK_CHANCE ? REMARK_NOTE : '') }],
-    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : [])]
+    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
   };
 }
 // A draft is an answer started while you are still holding the mic. Nothing is said, saved or searched
@@ -1153,7 +1267,7 @@ async function handleSend(hands){
       },
       onPause: ()=>{ if(turn === me && voice) voice.flush(); },   // say it now, don't wait for more text
       onTool: (name, said)=>{
-        if(name !== 'save_discussion' || !said || turn !== me) return;
+        if(name === 'search_web' || !said || turn !== me) return;
         // The reply is complete; Claude is only writing its notes. Free the conversation so you can already answer.
         me.noting = true; turn = null; state.busy = false; els.send.disabled = false;
         final = said; setCaption(plain(final), false);
@@ -1186,7 +1300,7 @@ async function handleSend(hands){
       log(`Reply finished after ${seconds()}.`, 'ok');
     }
   }catch(err){
-    if(me.noting) log(`The discussion note was not updated: ${err.message}`, 'warn');
+    if(me.noting) log(`A note was not saved: ${err.message}`, 'warn');
     else {
     if(turn !== me) return;   // you interrupted it, or the app locked
     log(`ERROR: ${err.message}`, 'warn');
@@ -1199,12 +1313,15 @@ async function handleSend(hands){
   }
   if(vaultKey !== vaultThen) calls = [];   // it locked while the note was being written
   let saved = 0;
+  const styleNotes = [];
   for(const c of calls){
     if(c.name === 'search_web') startSearch(c.input, plain(final));
     else if(memoryOn && c.name === 'save_memory' && saved++ < 3) saveMemory(c.input);
+    else if(styleOn && c.name === 'note_style') styleNotes.push(c.input);
     else if(memoryOn && c.name === 'save_discussion') saveDiscussion(c.input);
     else if(memoryOn && c.name === 'forget_memory') forgetMemory(c.input);
   }
+  if(styleNotes.length) learn(styleNotes);
   if(voice) noteVoiceProblem(await (me.finished || voice.finish()), plain(final));
 }
 function primeAudio(){
