@@ -1,0 +1,13 @@
+{
+  "addons": {
+    "site-reader-b1ae069b@jarvis.ccp141995": {
+      "updates": [
+        {
+          "version": "1.5.2",
+          "update_link": "https://raw.githubusercontent.com/ccp141995-oss/j-script-2/main/signed/jarvis-site-reader-1.5.2.xpi",
+          "update_hash": "sha256:0005f8344575e7fe8a5067c2dc4632c4f626493094035bfb091145f44f280653"
+        }
+      ]
+    }
+  }
+}
