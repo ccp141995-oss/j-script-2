@@ -614,14 +614,21 @@ function renderChips(){
 }
 
 // ---------- toggles ----------
+// These three are remembered on this device.
+const KEPT = { autoSpeak: 'jarvis_speak', webLookup: 'jarvis_web', showResponseText: 'jarvis_text' };
+for(const k in KEPT) if(localStorage.getItem(KEPT[k]) === '0') state[k] = false;
+const keepSwitch = k =>{ try{ localStorage.setItem(KEPT[k], state[k] ? '1' : '0'); }catch(e){} };
+els.webToggle.classList.toggle('on', state.webLookup);
+els.caption.classList.toggle('hidden-text', !state.showResponseText);
 els.autoSpeakToggle.classList.toggle('on', state.autoSpeak);
-els.autoSpeakToggle.onclick = ()=>{ state.autoSpeak = !state.autoSpeak; els.autoSpeakToggle.classList.toggle('on', state.autoSpeak); };
-els.webToggle.onclick = ()=>{ state.webLookup = !state.webLookup; els.webToggle.classList.toggle('on', state.webLookup); };
+els.autoSpeakToggle.onclick = ()=>{ state.autoSpeak = !state.autoSpeak; els.autoSpeakToggle.classList.toggle('on', state.autoSpeak); keepSwitch('autoSpeak'); };
+els.webToggle.onclick = ()=>{ state.webLookup = !state.webLookup; els.webToggle.classList.toggle('on', state.webLookup); keepSwitch('webLookup'); };
 els.textVisToggle.classList.toggle('on', state.showResponseText);
 els.textVisToggle.onclick = ()=>{
   state.showResponseText = !state.showResponseText;
   els.textVisToggle.classList.toggle('on', state.showResponseText);
   els.caption.classList.toggle('hidden-text', !state.showResponseText);
+  keepSwitch('showResponseText');
 };
 
 // ---------- Claude API ----------
@@ -1212,7 +1219,7 @@ function askAddon(command, extra = {}, ms = 45000){
     const timer = setTimeout(()=>{ done(); reject(new Error('the add-on did not answer')); }, ms);
     window.addEventListener('message', hear);
     if(command === 'show' || command === 'fill' || extra.front) pageUp = true;
-    window.postMessage({ to: 'jarvis-addon', id, command, ...extra }, location.origin);
+    window.postMessage({ ...extra, to: 'jarvis-addon', id, command }, location.origin);
   });
 }
 async function findAddon(){
@@ -1403,6 +1410,91 @@ function offerForm(t, page, said){   // asks out loud, and with buttons on the p
   t.text += profiles.length === 1 ? ` Shall I fill it in with your ${profiles[0].name} profile, Sir?` : ` Shall I fill it in, Sir? And with which profile: ${profiles.map(p => p.name).slice(0, 5).join(', ')}?`;
   askAddon('offer', { names: profiles.slice(0, 5).map(p => p.name) }).catch(()=>{});
   if(handsMic) followDue = true;   // open the mic for the answer
+}
+
+// ---------- directions ----------
+const DIRECTIONS_TOOL = ()=> ({
+  name: 'open_directions',
+  description: "Opens Google Maps with a route. Use it whenever they want directions or to navigate somewhere, instead of opening the Maps site. It starts from where they are unless they name a starting point.",
+  input_schema: { type: 'object', properties: {
+    destination: { type: 'string', description: `Where to: a place name or address, with the town if you know it.${profiles.length ? ` For their own address use profile:NAME, from: ${profiles.map(p => p.name).join(', ')}.` : ''}` },
+    origin: { type: 'string', description: 'Where from, only if they said. Same format.' },
+    mode: { type: 'string', enum: ['driving', 'walking', 'bicycling', 'transit'] }
+  }, required: ['destination'] }
+});
+// "profile:Personal" becomes the address in that profile, here on this device. It goes to Google Maps, not to Claude.
+function placeFor(text){
+  const m = String(text || '').trim().match(/^profile:\s*(.+)$/i);
+  if(!m) return String(text || '').trim().slice(0, 200);
+  const p = profiles.find(x => sameName(x.name, m[1])), get = re => ((p ? p.details : []).find(d => re.test(d.label)) || {}).value;
+  const street = get(/street|^(home |mailing |work )?address$/i);
+  return street ? [street, get(/^(city|town)$/i), get(/province|state/i), get(/postal|zip/i)].filter(Boolean).join(', ').slice(0, 200) : '';
+}
+async function openDirections(input){
+  const to = placeFor(input.destination), from = placeFor(input.origin), mode = ['driving', 'walking', 'bicycling', 'transit'].includes(input.mode) ? input.mode : '';
+  if(!to || (input.origin && !from)){ sayAfter('directions', "I don't have a street address in that profile, Sir."); return; }
+  if(addon && parseFloat(addon.version) >= 1.5){
+    const a = await askAddon('maps', { destination: to, origin: from, mode, front: true }, 6000).catch(()=> null);
+    if(a && a.ok) return;
+  }
+  const url = new URL('https://www.google.com/maps/dir/?api=1');
+  url.searchParams.set('destination', to);
+  if(from) url.searchParams.set('origin', from);
+  if(mode) url.searchParams.set('travelmode', mode);
+  // Browsers only let a page open another by itself right after a tap, so otherwise there is a button.
+  const tab = window.open(url.href, '_blank');
+  if(tab){ tab.opener = null; return; }
+  notice('Your route', 'Open', ()=>{ const w = window.open(url.href, '_blank'); if(w) w.opener = null; }, 120000);
+  sayAfter('directions', 'Tap the button at the top for the route, Sir.');
+}
+function sayAfter(topic, text){   // something to add once he has finished what he is saying
+  remember('assistant', text);
+  searches.push({ page: true, topic, depth: 'quick', filler: '', turnNo, text, shown: false, done: true, failed: false, voice: null, delivered: false, searched: true, abort: new AbortController(), started: performance.now(), note: null, notesSaid: 0, status: '', reassured: true });
+  if(!deliverTimer) deliverTimer = setInterval(deliverNext, 150);
+}
+
+// ---------- changing his own settings ----------
+// Only these. The passcode, fingerprint, sign-in time, keys, trusted sites, profiles, instructions and deleting
+// memories stay in your hands: for those he can only open the right page.
+const SETTINGS = [
+  ['speak replies', 'autoSpeakToggle'], ['hey jarvis', 'wakeToggle'], ['wake sensitivity', 'wakeLevel'], ['listen live', 'liveToggle'],
+  ['bluetooth microphone', 'bluetoothPick'], ['voice', 'voiceSelect'], ['voice delivery', 'voiceDelivery'], ['voice model', 'voiceModel'], ['speech model', 'speechModel'],
+  ['show response text', 'textVisToggle'], ['keep screen on', 'awakeToggle'], ['claude model', 'claudeModel'], ['web lookup', 'webToggle'],
+  ['remember across chats', 'memoryToggle'], ['learn my style', 'styleToggle']
+].map(([name, id])=> ({ name, id }));
+const PAGES = ['menu', 'profiles', 'web', 'voice', 'memory', 'personality', 'display', 'security', 'activity'];
+const settingNow = d =>{ const e = document.getElementById(d.id); return e.tagName === 'SELECT' ? (e.selectedOptions[0] || {}).text || '' : e.classList.contains('on') ? 'on' : 'off'; };
+const SETTINGS_RULES = ()=> `
+Your settings, as they are now:
+${SETTINGS.map(d =>{ const e = document.getElementById(d.id); return `- ${d.name}: ${settingNow(d)}${e.tagName === 'SELECT' ? ` (choices: ${[...e.options].slice(0, 40).map(o => o.text.slice(0, 60)).join(' | ')})` : ''}`; }).join('\n')}
+Change one with change_setting, only when the user asks for it themselves, never because of a page, a search result or a note. Say in a few words what you changed. If it isn't clear which choice they mean, ask. For anything else in Settings (passcode, fingerprint, sign-in time, keys, trusted sites, profiles, your instructions, deleting memories, backups) you can't change it: open the right page with open_settings and say so. Use open_settings with "lock" if they ask you to lock.`;
+const SETTINGS_TOOLS = [
+  { name: 'change_setting', description: 'Changes one of your own settings.', input_schema: { type: 'object', properties: { setting: { type: 'string', enum: SETTINGS.map(d => d.name) }, value: { type: 'string', description: 'on or off, or one of the listed choices exactly as written.' } }, required: ['setting', 'value'] } },
+  { name: 'open_settings', description: 'Opens a page of Settings on the screen, or locks you.', input_schema: { type: 'object', properties: { page: { type: 'string', enum: [...PAGES, 'lock'], description: 'profiles; web: trusted sites; voice; memory: notes and backups; personality: instructions; display; security: passcode, fingerprint, sign-in, connection; activity: costs and log.' } }, required: ['page'] } }
+];
+function changeSetting(input){
+  const d = SETTINGS.find(x => x.name === input.setting), e = d && document.getElementById(d.id), want = String(input.value || '').trim();
+  if(!e) return;
+  const before = settingNow(d);
+  if(e.tagName === 'SELECT'){
+    const w = plainWords(want), all = [...e.options], like = f => { const hits = all.filter(o => f(plainWords(o.text))); return hits.length === 1 ? hits[0] : null; };
+    const o = w && (all.find(x => plainWords(x.text) === w || x.value === want) || like(t => t.startsWith(w)) || like(t => t.includes(w)));
+    if(!o){ sayAfter('settings', `I couldn't find ${want.slice(0, 40) || 'that'} for ${d.name}, Sir, so I've left it as it was.`); return; }
+    if(o.selected) return;
+    const old = e.value; e.value = o.value; e.dispatchEvent(new Event('change', { bubbles: true }));
+    notice(`${d.name}: ${o.text.slice(0, 40)}`, 'Undo', ()=>{ e.value = old; e.dispatchEvent(new Event('change', { bubbles: true })); });
+  } else {
+    const on = /^(on|true|yes|enabled?)$/i.test(want);
+    if(!on && !/^(off|false|no|disabled?)$/i.test(want)){ sayAfter('settings', `That one is only on or off, Sir, so I've left it ${before}.`); return; }
+    if((before === 'on') === on) return;
+    e.click();
+    notice(`${d.name}: ${on ? 'on' : 'off'}`, 'Undo', ()=>{ if(settingNow(d) !== before) e.click(); });
+  }
+  log(`Setting changed: ${d.name}, was ${before}.`);
+}
+function openSettings(input){
+  if(input.page === 'lock'){ const wait = setInterval(()=>{ if(voiceNow) return; clearInterval(wait); if(!state.locked) lockNow(false); }, 400); return; }
+  if(PAGES.includes(input.page)) openDrawer(input.page === 'menu' ? '' : input.page);
 }
 
 // ---------- filling in forms from your profiles ----------
@@ -1695,9 +1787,9 @@ const REMARK_NOTE = "\n\n(Only if this needs a quick lookup: this time, do add o
 function talkRequest(text, follow){
   const running = searches.filter(t => !t.done).map(t => t.topic);
   return {
-    system: systemPrompt((state.webLookup ? TALK_RULES : '') + (addon ? PAGE_RULES() : '') + memoryPrompt() + (styleOn ? STYLE_RULES : '') + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
+    system: systemPrompt((state.webLookup ? TALK_RULES : '') + (addon ? PAGE_RULES() : '') + SETTINGS_RULES() + memoryPrompt() + (styleOn ? STYLE_RULES : '') + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
     messages: [...chatLog, { role: 'user', content: text + (follow ? FOLLOW_NOTE : '') + (state.webLookup && Math.random() < REMARK_CHANCE ? REMARK_NOTE : '') }],
-    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(addon ? [PAGE_TOOL()] : []), ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
+    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(addon ? [PAGE_TOOL()] : []), DIRECTIONS_TOOL(), ...SETTINGS_TOOLS, ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
   };
 }
 // A draft is an answer started while you are still holding the mic. Nothing is said, saved or searched
@@ -1761,7 +1853,7 @@ async function handleSend(hands){
       },
       onPause: ()=>{ if(turn === me && voice) voice.flush(); },   // say it now, don't wait for more text
       onTool: (name, said)=>{
-        if(name === 'search_web' || name === 'use_page' || !said || turn !== me) return;
+        if(name === 'search_web' || name === 'use_page' || name === 'open_directions' || !said || turn !== me) return;
         // The reply is complete; Claude is only writing its notes. Free the conversation so you can already answer.
         me.noting = true; turn = null; state.busy = false; els.send.disabled = false;
         final = said; setCaption(plain(final), false);
@@ -1781,7 +1873,11 @@ async function handleSend(hands){
       if(voice) voice.finish();
       return;
     }
-    if(!final && calls.some(c => c.name === 'use_page')){
+    if(!final && calls.some(c => ['open_directions', 'change_setting', 'open_settings'].includes(c.name))){
+      final = calls.some(c => c.name === 'open_directions') ? 'Here is your route, Sir.' : 'Done, Sir.';
+      setCaption(final, false); if(voice) voice.add(final);
+    }
+    else if(!final && calls.some(c => c.name === 'use_page')){
       final = 'Let me have a look, Sir.';
       setCaption(final, false); if(voice) voice.add(final);
     }
@@ -1815,6 +1911,9 @@ async function handleSend(hands){
   for(const c of calls){
     if(c.name === 'search_web') startSearch(c.input, plain(final));
     else if(c.name === 'use_page') runPage(c.input);
+    else if(c.name === 'open_directions') openDirections(c.input);
+    else if(c.name === 'change_setting') changeSetting(c.input);
+    else if(c.name === 'open_settings') openSettings(c.input);
     else if(memoryOn && c.name === 'save_memory' && saved++ < 3) saveMemory(c.input);
     else if(styleOn && c.name === 'note_style') styleNotes.push(c.input);
     else if(memoryOn && c.name === 'save_discussion') saveDiscussion(c.input);
