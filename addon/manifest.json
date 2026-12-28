@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "JARVIS site reader",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "Lets JARVIS open and read pages on the sites you trust, and fill in forms when you ask. It can't press buttons or submit.",
   "icons": { "192": "icon-192.png" },
   "browser_specific_settings": {

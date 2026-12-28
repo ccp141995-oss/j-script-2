@@ -24,7 +24,9 @@ if(what === 'check'){
   if(!execFileSync('unzip', ['-Z1', from], { encoding: 'utf8' }).split('\n').includes('META-INF/mozilla.rsa')) stop('That file is not signed by Mozilla.');
   const m = JSON.parse(inside('manifest.json'));
   if(m.version !== version || m.browser_specific_settings.gecko.id !== id) stop('The signed file is not this add-on or this version.');
-  for(const f of readdirSync('addon')) if(!inside(f).equals(readFileSync(`addon/${f}`)) && f !== 'manifest.json') stop(`${f} in the signed file differs from addon/.`);
+  // Only the files kept in git: web-ext leaves a note of its own in addon/ while signing.
+  const ours = execFileSync('git', ['ls-files', 'addon'], { encoding: 'utf8' }).trim().split('\n').map(f => f.slice('addon/'.length));
+  for(const f of ours) if(!inside(f).equals(readFileSync(`addon/${f}`)) && f !== 'manifest.json') stop(`${f} in the signed file differs from addon/.`);
   mkdirSync('signed', { recursive: true });
   for(const f of readdirSync('signed')) if(f.endsWith('.xpi')) rmSync(`signed/${f}`);
   const name = `jarvis-site-reader-${version}.xpi`;
