@@ -1587,7 +1587,42 @@ function cancelRecording(){   // app hidden or locked: throw the audio away and 
 }
 async function openMic(){
   if(mediaStream && mediaStream.getAudioTracks().some(t => t.readyState === 'live')) return mediaStream;
-  return navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  return askForMic();
+}
+// Echo cancelling is left off: on Android it puts the phone in call mode, and JARVIS's voice then sounds thin
+// and watery, even after the mic closes. He always stops talking before he listens, so it isn't needed.
+// Bluetooth can't carry good sound while its own mic is open. So with a headset connected, JARVIS listens
+// through the phone's mic (the default), or closes the mic while he talks, or puts up with call quality.
+const BLUETOOTH = 'jarvis_bluetooth';
+const BLUETOOTH_CHOICES = [['phone', "Listen with the phone's mic (default)"], ['rest', 'Headset mic, closed while he talks'], ['headset', 'Headset mic, always open (call quality)']];
+let bluetooth = BLUETOOTH_CHOICES.some(c => c[0] === localStorage.getItem(BLUETOOTH)) ? localStorage.getItem(BLUETOOTH) : 'phone';
+let lastMic = '';
+async function phoneMicId(){   // the phone's own mic, if a Bluetooth headset is connected
+  if(bluetooth !== 'phone' || !navigator.mediaDevices.enumerateDevices) return '';
+  const mics = (await navigator.mediaDevices.enumerateDevices().catch(()=> [])).filter(d => d.kind === 'audioinput');
+  const own = mics.find(d => /^speakerphone$/i.test(d.label.trim()));
+  return own && mics.some(d => /bluetooth/i.test(d.label)) ? own.deviceId : '';
+}
+async function askForMic(){
+  const ask = (echoCancellation, id) => navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation, noiseSuppression: true, autoGainControl: true, ...(id ? { deviceId: { exact: id } } : {}) } });
+  const open = async id =>{
+    try{ return await ask(false, id); }
+    catch(err){
+      if(err.name === 'NotAllowedError' || err.name === 'NotFoundError') throw err;
+      if(id) return open('');   // the phone's mic isn't available after all
+      log('This phone only opens the mic in call mode, so his voice may sound thinner.', 'warn');
+      return ask(true);
+    }
+  };
+  const id = await phoneMicId();
+  let stream = await open(id);
+  if(!id){   // the very first time, Chrome only names the mics once you have allowed them
+    const late = await phoneMicId();
+    if(late){ stream.getTracks().forEach(t => t.stop()); stream = await open(late); }
+  }
+  const name = stream.getAudioTracks()[0].label;
+  if(name !== lastMic){ lastMic = name; log(`Listening through: ${name || 'default mic'}.`); }
+  return stream;
 }
 async function transcribe(blob, seconds){
   const form = new FormData();
@@ -1796,18 +1831,8 @@ async function startHands(){
     wakeMsg('Starting. The first time downloads about 20 MB…');
     mic.port = await openBox();
     if(!current()) return;
-    // Echo cancelling is left off: on Android it switches the phone to call-quality sound, which would spoil his voice.
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
-    if(!current()){ stream.getTracks().forEach(t => t.stop()); return; }
-    mic.stream = stream;
-    await loadWorklet().catch(()=>{ workletReady = null; throw new Error('mic-worklet.js is missing or could not load'); });
+    if(!(await attachMic(mic)) && !mic.resting) return;
     if(!current()) return;
-    mic.source = audioCtx.createMediaStreamSource(stream);
-    mic.node = new AudioWorkletNode(audioCtx, 'jarvis-mic', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit' });
-    mic.node.port.onmessage = e => handsSound(mic, e.data);
-    mic.source.connect(mic.node);
-    mic.port.postMessage('reset');
-    stream.getAudioTracks()[0].onended = ()=>{ if(handsMic === mic){ stopHands(); wakeMsg('Another app took the mic. Reopen JARVIS to listen again.'); } };
     els.micBtn.classList.add('waiting');
     wakeMsg(audioCtx.state === 'running' ? 'Listening for "Hey Jarvis".' : 'Tap the screen once to start listening.');
     getAcks();
@@ -1818,6 +1843,47 @@ async function startHands(){
     wakeMsg(err.name === 'NotAllowedError' ? "Mic access is blocked. Allow it in Chrome's settings for this site." : `Could not start: ${err.message || err.name}.`);
   }
 }
+async function attachMic(mic){
+  const go = mic.tries = (mic.tries || 0) + 1, wanted = ()=> handsMic === mic && !mic.resting && mic.tries === go;
+  const stream = await askForMic();
+  if(wanted()) await loadWorklet().catch(()=>{ workletReady = null; stream.getTracks().forEach(t => t.stop()); throw new Error('mic-worklet.js is missing or could not load'); });
+  if(!wanted()){ stream.getTracks().forEach(t => t.stop()); return false; }
+  mic.stream = stream;
+  mic.source = audioCtx.createMediaStreamSource(stream);
+  mic.node = new AudioWorkletNode(audioCtx, 'jarvis-mic', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit' });
+  mic.node.port.onmessage = e => handsSound(mic, e.data);
+  mic.source.connect(mic.node);
+  mic.port.postMessage('reset');
+  stream.getAudioTracks()[0].onended = ()=>{ if(handsMic === mic && mic.stream === stream){ stopHands(); wakeMsg('Another app took the mic, or a headset was disconnected. Reopen JARVIS to listen again.'); } };
+  return true;
+}
+function detachMic(mic){
+  if(mic.source) mic.source.disconnect();
+  if(mic.node){ mic.node.port.onmessage = null; mic.node.disconnect(); }
+  if(mic.stream) mic.stream.getTracks().forEach(t => t.stop());
+  mic.source = mic.node = mic.stream = null;
+}
+// Closes the hands-free mic while he talks, so Bluetooth can go back to full quality.
+function restMic(){
+  if(bluetooth !== 'rest' || !handsMic || handsMic.resting) return;
+  handsMic.resting = true; recentSound = [];
+  detachMic(handsMic);
+}
+setInterval(()=>{
+  const mic = handsMic;
+  if(!mic || !mic.resting || turn || voiceNow || searches.length || listening || ackPlaying || els.micBtn.disabled) return;
+  mic.resting = false;
+  attachMic(mic).catch(err =>{ if(handsMic !== mic) return; stopHands(); log(`The mic could not reopen: ${err.message || err.name}`, 'warn'); wakeMsg('The mic could not reopen. Turn Hey Jarvis off and on again.'); });
+}, 200);
+{
+  const pick = document.getElementById('bluetoothPick');
+  BLUETOOTH_CHOICES.forEach(([id, label]) => pick.add(new Option(label, id, false, id === bluetooth)));
+  pick.onchange = ()=>{
+    bluetooth = pick.value;
+    try{ localStorage.setItem(BLUETOOTH, bluetooth); }catch(e){}
+    if(handsMic){ stopHands(); startHands(); }   // take effect now
+  };
+}
 function stopHands(){
   handsRun++; calling++; followDue = false;
   dropCapture(); stopAck();
@@ -1825,9 +1891,7 @@ function stopHands(){
   els.micBtn.classList.remove('waiting');
   const mic = handsMic; handsMic = null;
   if(!mic) return;
-  if(mic.source) mic.source.disconnect();
-  if(mic.node){ mic.node.port.onmessage = null; mic.node.disconnect(); }
-  if(mic.stream) mic.stream.getTracks().forEach(t => t.stop());
+  detachMic(mic);
   wakeMsg(wakeOn && !state.locked ? 'Paused.' : '');
 }
 // Browsers only allow sound after a tap, so the first tap after opening finishes the job.
@@ -1957,7 +2021,7 @@ function wavFile(pieces){
 
 // After he finishes answering something you said hands-free, listen briefly so you can just reply.
 setInterval(()=>{
-  if(!followDue || !handsMic || state.locked) return;
+  if(!followDue || !handsMic || !handsMic.stream || state.locked) return;
   if(turn || voiceNow || searches.length || listening || capture || ackPlaying || els.micBtn.disabled) return;
   followDue = false;
   if(++follows > FOLLOW_LIMIT) return;
@@ -2534,6 +2598,7 @@ function startVoice(onFirstSound){
   let spoken = 0, played = 0, ended = false, stopped = false, failed = false, settle;
   const finished = new Promise(resolve=>{ settle = resolve; });
 
+  restMic();
   const me = voiceNow = {
     add(text){ pending += text; cutClips(false); },
     flush(){ cutClips(true); },
