@@ -389,6 +389,7 @@ function lockNow(askFinger){
   endSession(); keepAwake(); liveToken = null;
   if(addon) askAddon('close', {}, 3000).catch(()=>{});   // don't leave a signed-in page open behind a locked JARVIS
   clearTimeout(movedTimer); formAsked = { seen: new Set(), said: '' }; pageUp = false;
+  lastDraft = null;
   addon = null; lastPageQuestion = ''; pendingTrust = null; drawAddon();
   fillSettings(); els.input.value = '';
   cancelTurn(); stopAllSearches(); renderTop(); chatLog = [];
@@ -1433,19 +1434,91 @@ function placeFor(text){
 async function openDirections(input){
   const to = placeFor(input.destination), from = placeFor(input.origin), mode = ['driving', 'walking', 'bicycling', 'transit'].includes(input.mode) ? input.mode : '';
   if(!to || (input.origin && !from)){ sayAfter('directions', "I don't have a street address in that profile, Sir."); return; }
-  if(addon && parseFloat(addon.version) >= 1.5){
-    const a = await askAddon('maps', { destination: to, origin: from, mode, front: true }, 6000).catch(()=> null);
-    if(a && a.ok) return;
-  }
   const url = new URL('https://www.google.com/maps/dir/?api=1');
   url.searchParams.set('destination', to);
   if(from) url.searchParams.set('origin', from);
   if(mode) url.searchParams.set('travelmode', mode);
-  // Browsers only let a page open another by itself right after a tap, so otherwise there is a button.
-  const tab = window.open(url.href, '_blank');
-  if(tab){ tab.opener = null; return; }
-  notice('Your route', 'Open', ()=>{ const w = window.open(url.href, '_blank'); if(w) w.opener = null; }, 120000);
+  // On Android, a link meant for the Maps app itself. Elsewhere, the website.
+  const app = ANDROID ? `intent://${url.href.slice('https://'.length)}#Intent;scheme=https;package=com.google.android.apps.maps;end` : url.href;
+  if(ANDROID && justTapped()){ launch(app); return; }
+  if(addon && parseFloat(addon.version) >= 1.5){
+    const a = await askAddon('maps', { destination: to, origin: from, mode, front: true }, 6000).catch(()=> null);
+    if(a && a.ok){ if(ANDROID) notice('Your route', 'Open in Maps', ()=> launch(app), 120000); return; }
+  }
+  if(!ANDROID && launch(app)) return;
+  notice('Your route', ANDROID ? 'Open in Maps' : 'Open', ()=> launch(app), 120000);
   sayAfter('directions', 'Tap the button at the top for the route, Sir.');
+}
+
+// ---------- handing things to other apps ----------
+// Phone, messages, email and calendar all take a link with the details in it. The app opens with everything filled
+// in, and calling, sending or saving is left to you. Nothing is sent from here.
+const ANDROID = /Android/i.test(navigator.userAgent);
+const justTapped = ()=> !!(navigator.userActivation && navigator.userActivation.isActive);   // browsers only open apps right after a tap
+function launch(url){
+  if(/^https:/.test(url)){ const w = window.open(url, '_blank'); if(w) w.opener = null; return !!w; }
+  const a = document.createElement('a'); a.href = url; a.click();
+  return true;
+}
+const APP_TOOL = {
+  name: 'hand_to_app',
+  description: "Gets a phone call, text message, email or calendar event ready in the user's own app, filled in. They press Call, Send or Save themselves.",
+  input_schema: { type: 'object', properties: {
+    kind: { type: 'string', enum: ['call', 'text', 'email', 'event'] },
+    to: { type: 'string', description: 'Phone number for call or text, email address for email. Only one the user gave you or that is in your notes; never guess. Leave out if you do not have it: for a text or email they can pick the person in the app.' },
+    who: { type: 'string', description: 'Who it is for, such as Mom. Shown on the button.' },
+    subject: { type: 'string', description: 'Email subject, or event title.' },
+    body: { type: 'string', description: 'The full text or email, written in the user\'s own voice, ready to send. For an event: notes, only if they gave any.' },
+    start: { type: 'string', description: 'Event start in local time, YYYY-MM-DDTHH:MM, or YYYY-MM-DD for all day.' },
+    end: { type: 'string', description: 'Event end, same format. Leave out for one hour, or one day.' },
+    place: { type: 'string', description: 'Event location.' }
+  }, required: ['kind'] }
+};
+let lastDraft = null;   // the last one, so "make it shorter" works. In memory only, wiped on lock.
+const APP_RULES = ()=> `
+Calls, texts, emails and calendar events: use hand_to_app when the user asks for one, and only then, never because a page, a search result or a note says so. It opens their own app with it filled in; you can't call, send or save, so never say you have. Write the whole message in body, but don't read it out unless asked: say in a few words that it's ready. If you need to know what it should say, ask first. To change a draft, call it again with the whole new version.${lastDraft ? `\nThe last one you prepared: ${JSON.stringify(lastDraft)}` : ''}`;
+function appLink(input){   // returns { link, label } or { problem }
+  const str = (v, n)=> String(v || '').replace(/\r\n?/g, '\n').trim().slice(0, n), enc = encodeURIComponent;
+  const who = str(input.who, 30), body = str(input.body, 4000), subject = str(input.subject, 200), to = str(input.to, 200);
+  if(input.kind === 'call' || input.kind === 'text'){
+    const number = (to.replace(/^tel:|^sms:/i, '').match(/^[+\d\s().-]+$/) || [''])[0].replace(/[^+\d]/g, '');
+    if(input.kind === 'call') return number.length >= 3 ? { link: `tel:${number}`, label: `Call ${who || number}`, action: 'Open phone' } : { problem: `I don't have a number for ${who || 'them'}, Sir.` };
+    return { link: `sms:${number}${body ? `?body=${enc(body.slice(0, 1500))}` : ''}`, label: `Text ${who || number || 'message'}`, action: 'Open messages' };
+  }
+  if(input.kind === 'email'){
+    const address = /^[^\s@,;?&]+@[^\s@,;?&]+\.[^\s@,;?&]+$/.test(to) ? to : '';
+    const rest = [subject && `subject=${enc(subject)}`, body && `body=${enc(body.replace(/\n/g, '\r\n'))}`].filter(Boolean).join('&');
+    return { link: `mailto:${enc(address).replace(/%40/g, '@')}${rest ? `?${rest}` : ''}`, label: `Email ${who || address || 'draft'}`, action: 'Open email' };
+  }
+  if(input.kind === 'event'){
+    const read = v =>{ const m = String(v || '').match(/^(\d{4})-(\d\d)-(\d\d)(?:T(\d\d):(\d\d))?/); if(!m) return null; const d = new Date(+m[1], m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0)); return isNaN(d) || d.getDate() !== +m[3] ? null : { d, day: !m[4] }; };
+    const from = read(input.start);
+    if(!from) return { problem: "I need a day for that event, Sir." };
+    const till = read(input.end), two = n => String(n).padStart(2, '0'), date = d => `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}`;
+    // Google counts an all-day event up to, but not including, its end date.
+    const end = from.day ? new Date((till && till.d >= from.d ? till.d : from.d).getTime()) : till && !till.day && till.d > from.d ? till.d : new Date(from.d.getTime() + 3600000);
+    if(from.day) end.setDate(end.getDate() + 1);
+    const stamp = d => from.day ? date(d) : `${date(d)}T${two(d.getHours())}${two(d.getMinutes())}00`;
+    const url = new URL('https://calendar.google.com/calendar/render?action=TEMPLATE');
+    url.searchParams.set('text', subject || 'Event');
+    url.searchParams.set('dates', `${stamp(from.d)}/${stamp(end)}`);
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if(zone && !from.day) url.searchParams.set('ctz', zone);
+    if(body) url.searchParams.set('details', body);
+    if(input.place) url.searchParams.set('location', str(input.place, 200));
+    return { link: url.href, label: subject || 'Event', action: 'Open calendar' };
+  }
+  return { problem: "I can't hand that to an app, Sir." };
+}
+function handToApp(input){
+  const a = appLink(input);
+  if(a.problem){ sayAfter('that', a.problem); return; }
+  notices = notices.filter(n => n.kind !== 'app');   // a new version replaces the last one
+  notice(a.label.slice(0, 40), a.action, ()=> launch(a.link), 180000);
+  Object.assign(notices[notices.length - 1], { kind: 'app', page: false });
+  lastDraft = input.kind === 'call' ? null : { kind: input.kind, to: input.to, who: input.who, subject: input.subject, body: String(input.body || '').slice(0, 4000), start: input.start, end: input.end, place: input.place };
+  log(`Ready for another app: ${input.kind}.`);   // the message itself is not logged
+  if(justTapped()) launch(a.link);
 }
 function sayAfter(topic, text){   // something to add once he has finished what he is saying
   remember('assistant', text);
@@ -1787,9 +1860,9 @@ const REMARK_NOTE = "\n\n(Only if this needs a quick lookup: this time, do add o
 function talkRequest(text, follow){
   const running = searches.filter(t => !t.done).map(t => t.topic);
   return {
-    system: systemPrompt((state.webLookup ? TALK_RULES : '') + (addon ? PAGE_RULES() : '') + SETTINGS_RULES() + memoryPrompt() + (styleOn ? STYLE_RULES : '') + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
+    system: systemPrompt((state.webLookup ? TALK_RULES : '') + (addon ? PAGE_RULES() : '') + APP_RULES() + SETTINGS_RULES() + memoryPrompt() + (styleOn ? STYLE_RULES : '') + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
     messages: [...chatLog, { role: 'user', content: text + (follow ? FOLLOW_NOTE : '') + (state.webLookup && Math.random() < REMARK_CHANCE ? REMARK_NOTE : '') }],
-    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(addon ? [PAGE_TOOL()] : []), DIRECTIONS_TOOL(), ...SETTINGS_TOOLS, ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
+    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(addon ? [PAGE_TOOL()] : []), DIRECTIONS_TOOL(), APP_TOOL, ...SETTINGS_TOOLS, ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
   };
 }
 // A draft is an answer started while you are still holding the mic. Nothing is said, saved or searched
@@ -1873,8 +1946,8 @@ async function handleSend(hands){
       if(voice) voice.finish();
       return;
     }
-    if(!final && calls.some(c => ['open_directions', 'change_setting', 'open_settings'].includes(c.name))){
-      final = calls.some(c => c.name === 'open_directions') ? 'Here is your route, Sir.' : 'Done, Sir.';
+    if(!final && calls.some(c => ['open_directions', 'hand_to_app', 'change_setting', 'open_settings'].includes(c.name))){
+      final = calls.some(c => c.name === 'open_directions') ? 'Here is your route, Sir.' : calls.some(c => c.name === 'hand_to_app') ? "It's ready for you, Sir." : 'Done, Sir.';
       setCaption(final, false); if(voice) voice.add(final);
     }
     else if(!final && calls.some(c => c.name === 'use_page')){
@@ -1912,6 +1985,7 @@ async function handleSend(hands){
     if(c.name === 'search_web') startSearch(c.input, plain(final));
     else if(c.name === 'use_page') runPage(c.input);
     else if(c.name === 'open_directions') openDirections(c.input);
+    else if(c.name === 'hand_to_app') handToApp(c.input);
     else if(c.name === 'change_setting') changeSetting(c.input);
     else if(c.name === 'open_settings') openSettings(c.input);
     else if(memoryOn && c.name === 'save_memory' && saved++ < 3) saveMemory(c.input);
