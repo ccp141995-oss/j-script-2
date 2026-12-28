@@ -1,0 +1,6 @@
+{
+  "name": "jarvis-addon-tools",
+  "private": true,
+  "description": "Mozilla's signing tool, pinned. Used only by the sign-addon workflow.",
+  "devDependencies": { "web-ext": "10.10.0" }
+}

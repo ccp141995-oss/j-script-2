@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>JARVIS: trusted sites</title><link rel="stylesheet" href="sites.css"></head>
+<body><main>
+  <section id="ask" hidden>
+    <h1>Trust this site?</h1>
+    <p id="host"></p>
+    <p id="scope"></p>
+    <p>JARVIS will be able to open it, read what's on the page, and fill in forms when you ask, now and in future.</p>
+    <button id="yes">Confirm</button>
+    <button id="no" class="quiet">Not now</button>
+    <p id="askMsg" role="status"></p>
+  </section>
+  <section id="manage">
+    <h1>Trusted sites</h1>
+    <p>JARVIS can open these and read what's on the page, including after you sign in. The text goes to Claude so he can answer you. When you ask, he can fill in a form from one of your profiles. He can't press buttons or submit anything. Ask him for a new site and it will be added here once you confirm it.</p>
+    <ul id="list"></ul>
+    <details><summary>Add one by hand</summary>
+      <form id="add">
+        <label for="url">Web address</label><input id="url" type="text" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="www.example.ca" required>
+        <label for="name">What you'll call it</label><input id="name" type="text" maxlength="30" placeholder="library" required>
+        <button>Trust this site</button>
+      </form>
+    </details>
+    <p id="msg" role="status"></p>
+  </section>
+</main><script src="hosts.js"></script><script src="sites.js"></script></body></html>

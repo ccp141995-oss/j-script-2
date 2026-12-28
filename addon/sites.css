@@ -1,0 +1,15 @@
+:root{color-scheme:dark}
+body{margin:0;background:#07060d;color:#e6e1ff;font:16px/1.5 system-ui,sans-serif;min-width:300px}
+main{max-width:520px;margin:0 auto;padding:20px 16px}
+h1{font-size:20px;margin:0 0 8px} p{color:#b3abd6;margin:0 0 16px}
+label{display:block;margin:12px 0 4px}
+input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #3a2f66;border-radius:6px;background:#120e22;color:inherit;font:inherit}
+button{padding:12px 14px;border:1px solid #6a4dff;border-radius:6px;background:#2a1b66;color:#fff;font:inherit}
+form button{width:100%;margin-top:16px}
+#msg{margin-top:14px;min-height:1.5em}
+ul{list-style:none;padding:0;margin:0} li{display:flex;gap:12px;align-items:center;border-top:1px solid #241d42;padding:12px 0}
+li div{flex:1;min-width:0;overflow-wrap:anywhere} li small{display:block;color:#b3abd6} li button{background:none;border-color:#3a2f66}
+[hidden]{display:none!important}
+#host{font-size:24px;line-height:1.3;color:#fff;overflow-wrap:anywhere;padding:16px;border:1px solid #6a4dff;border-radius:6px;background:#120e22}
+#ask button{width:100%;margin-bottom:10px} .quiet{background:none;border-color:#3a2f66}
+summary{padding:14px 0;cursor:pointer;border-top:1px solid #241d42}

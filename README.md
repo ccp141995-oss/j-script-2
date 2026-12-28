@@ -4,4 +4,5 @@ A personal voice assistant that runs in the browser, hosted on GitHub Pages.
 
 - `index.html` and `app.js` are the app.
 - `wake*` files handle "Hey Jarvis", on the device.
-- No keys or personal details belong in this repository. They are kept encrypted in the browser or on a private relay.
+- `addon/` is the Firefox add-on. When it changes, Mozilla signs it and the result goes in `signed/`, where Firefox looks for updates.
+- No keys or personal details belong in this repository. They are kept encrypted in the browser, on a private relay, or as GitHub secrets.

@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "JARVIS site reader",
+  "version": "1.5.1",
+  "description": "Lets JARVIS open and read pages on the sites you trust, and fill in forms when you ask. It can't press buttons or submit.",
+  "icons": { "192": "icon-192.png" },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "site-reader-b1ae069b@jarvis.ccp141995",
+      "strict_min_version": "142.0",
+      "update_url": "https://raw.githubusercontent.com/ccp141995-oss/j-script-2/main/signed/updates.json",
+      "data_collection_permissions": { "required": ["websiteContent", "browsingActivity"] }
+    },
+    "gecko_android": { "strict_min_version": "142.0" }
+  },
+  "permissions": ["storage", "scripting", "tabs"],
+  "optional_host_permissions": ["https://*/*"],
+  "background": { "scripts": ["hosts.js", "forms.js", "background.js"] },
+  "content_scripts": [{
+    "matches": ["https://ccp141995-oss.github.io/j-script-2/", "https://ccp141995-oss.github.io/j-script-2/index.html"],
+    "js": ["bridge.js"], "run_at": "document_start"
+  }],
+  "action": { "default_title": "JARVIS: trusted sites", "default_popup": "sites.html" },
+  "options_ui": { "page": "sites.html", "open_in_tab": true }
+}

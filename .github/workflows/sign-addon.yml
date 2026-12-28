@@ -1,0 +1,54 @@
+# When addon/ changes on main, Mozilla signs it and the result goes in signed/, where Firefox looks for updates.
+# Needs two repository secrets: AMO_JWT_ISSUER and AMO_JWT_SECRET.
+name: Sign the Firefox add-on
+on:
+  push:
+    branches: [main]
+    paths: ['addon/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: sign-addon
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      - name: Is there a new version?
+        id: check
+        run: node tools/publish-addon.mjs check
+      - name: Are the Mozilla keys set up?
+        id: keys
+        if: steps.check.outputs.go == 'true'
+        env:
+          READY: ${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}
+        run: |
+          echo "ready=$READY" >> "$GITHUB_OUTPUT"
+          if [ "$READY" != "true" ]; then echo "::warning::Not signed: add AMO_JWT_ISSUER and AMO_JWT_SECRET under Settings, Secrets and variables, Actions, then run this again."; fi
+      - name: Get Mozilla's tool
+        if: steps.keys.outputs.ready == 'true'
+        run: npm ci --prefix tools --ignore-scripts --no-audit --no-fund
+      - name: Check the add-on
+        if: steps.keys.outputs.ready == 'true'
+        run: tools/node_modules/.bin/web-ext lint --source-dir addon --self-hosted --warnings-as-errors --no-config-discovery
+      - name: Sign
+        if: steps.keys.outputs.ready == 'true'
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: tools/node_modules/.bin/web-ext sign --channel unlisted --source-dir addon --artifacts-dir "$RUNNER_TEMP/out" --approval-timeout 1500000 --no-input --no-config-discovery
+      - name: Publish
+        if: steps.keys.outputs.ready == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          rm -rf tools/node_modules
+          node tools/publish-addon.mjs publish "$RUNNER_TEMP/out"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add signed
+          git commit -m "Signed add-on $VERSION"
+          git pull --rebase origin main
+          git push origin HEAD:main
