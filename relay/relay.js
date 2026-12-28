@@ -11,6 +11,7 @@
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total.
 
+const VERSION = 2;                                  // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -193,7 +194,7 @@ export default {
     const allowed = env.TEST_ORIGIN || ORIGIN;
     if(request.method === 'GET' && pathname === '/'){   // open the relay's address in a browser to see what is left to set up
       const line = (ok, what) => `${ok ? '[done]   ' : '[to do]  '}${what}`;
-      return new Response(['JARVIS relay is running.', '', line(env.ANTHROPIC_KEY, 'ANTHROPIC_KEY'), line(env.ELEVEN_KEY, 'ELEVEN_KEY'), line(env.DB, 'Database named DB'),
+      return new Response([`JARVIS relay is running. Version ${VERSION}.`, '', line(env.ANTHROPIC_KEY, 'ANTHROPIC_KEY'), line(env.ELEVEN_KEY, 'ELEVEN_KEY'), line(env.DB, 'Database named DB'),
         line(devicesOf(env).length, 'DEVICES (your phone\'s code)')].join('\n'), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
     }
     if(origin !== allowed) return new Response('Not for you.', { status: 403 });
