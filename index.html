@@ -145,9 +145,22 @@
     padding:14px 18px calc(18px + var(--safe-b));overflow-y:auto;
   }
   .drawer.open{transform:translateY(0);}
-  .drawer-handle{width:36px;height:4px;background:var(--border);border-radius:2px;margin:0 auto 14px;}
+  .set-head{position:sticky;top:-14px;z-index:1;display:flex;align-items:center;gap:8px;min-height:48px;margin:-14px -18px 8px;padding:6px 10px 6px 18px;background:var(--panel);border-bottom:1px solid var(--border);}
+  .set-head h2{flex:1;margin:0;font-size:17px;font-weight:600;}
+  .head-btn{width:44px;height:44px;flex-shrink:0;background:none;border:none;color:var(--text);font-size:18px;cursor:pointer;}
+  #setBack{margin-left:-14px;font-size:28px;line-height:1;}
+  .menu-row{display:block;width:100%;text-align:left;padding:12px 2px;background:none;border:none;border-bottom:1px solid var(--border);color:var(--text);font-family:var(--sans);cursor:pointer;}
+  .menu-row b{display:block;font-size:15px;font-weight:600;}
+  .menu-row span{display:block;margin-top:2px;font-size:13px;color:rgba(230,225,255,.7);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  #setMenu .action{margin-top:16px;}
+  .detail{display:flex;gap:6px;margin-bottom:8px;}
+  .detail input:first-child{flex:0 0 38%;min-width:0;} .detail input:nth-child(2){flex:1;min-width:0;}
+  .detail button{width:40px;flex-shrink:0;background:none;border:1px solid var(--border);border-radius:6px;color:var(--text);cursor:pointer;}
+  .drawer .detail input[type=text], .drawer #profileName[type=text]{font-family:var(--sans);font-size:14px;}
+  .wide{width:100%;box-sizing:border-box;background:var(--panel-2);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--sans);font-size:14px;line-height:1.4;outline:none;resize:vertical;}
   .drawer h3{font-family:var(--mono);font-size:11px;letter-spacing:2px;color:var(--dim);margin:16px 0 8px;}
-  .drawer h3:first-of-type{margin-top:0;}
+  .drawer h3{color:rgba(230,225,255,.7);}
+  .set-page > h3:first-child{margin-top:4px;}
   .toggle-row{display:flex;align-items:center;justify-content:space-between;font-size:13px;padding:8px 0;}
   .switch{position:relative;width:38px;height:20px;border-radius:10px;background:var(--border);cursor:pointer;transition:.15s;flex-shrink:0;}
   .switch::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--dim);transition:.15s;}
@@ -159,8 +172,9 @@
   }
   .drawer button.action{
     margin-top:8px;width:100%;text-align:center;padding:9px;border-radius:6px;
-    background:var(--panel-2);border:1px solid var(--border);color:var(--dim);font-family:var(--mono);font-size:11px;
+    background:var(--panel-2);border:1px solid var(--border);color:rgba(230,225,255,.8);font-family:var(--mono);font-size:12px;min-height:44px;cursor:pointer;
   }
+  .drawer button.action.main{background:linear-gradient(145deg, var(--blue), var(--violet));border:none;color:#fff;}
   .log{font-family:var(--mono);font-size:10px;color:var(--dim);line-height:1.7;max-height:140px;overflow-y:auto;}
   .log div{white-space:pre-wrap;}
   .log .warn{color:var(--pink);}
@@ -208,111 +222,149 @@
   </main>
 
   <div class="backdrop" id="backdrop"></div>
-  <div class="drawer" id="drawer">
-    <div class="drawer-handle"></div>
-
-    <h3>ACCESS</h3>
-    <div id="keysBox">
-    <p style="font-size:11px;color:var(--dim);margin:0 0 8px;line-height:1.5;">
-      Encrypted on this device with your passcode. Only sent to Anthropic and ElevenLabs.
-    </p>
-    <input id="anthropicKey" type="password" placeholder="Anthropic API key (sk-ant-…)" style="margin-bottom:8px;">
-    <input id="elevenKey" type="password" placeholder="ElevenLabs API key (voice in and out)">
-    <button class="action" id="saveKeysBtn">💾 SAVE KEYS</button>
+  <div class="drawer" id="drawer" role="dialog" aria-labelledby="setTitle">
+    <div class="set-head">
+      <button class="head-btn" id="setBack" aria-label="Back to settings" hidden>‹</button>
+      <h2 id="setTitle">Settings</h2>
+      <button class="head-btn" id="setClose" aria-label="Close settings">✕</button>
     </div>
-    <div id="relayBox" hidden>
-      <p class="note" id="relayState"></p>
-      <button class="action" id="relayCodeBtn">COPY THIS PHONE'S CODE</button>
-      <textarea id="relayCode" class="code" rows="4" readonly hidden aria-label="This phone's relay code"></textarea>
-      <button class="action" id="relayTestBtn">CHECK CONNECTION</button>
-      <p class="note" id="relayMsg" aria-live="polite"></p>
-    </div>
-    <button class="action" id="changePassBtn">CHANGE PASSCODE</button>
-    <button class="action" id="fingerBtn">TURN ON FINGERPRINT UNLOCK</button>
-    <label class="pick" for="stayPick">Ask me to sign in after</label>
-    <select class="pick-select" id="stayPick"></select>
-    <button class="action" id="lockBtn">LOCK NOW</button>
-    <p class="note" id="fingerMsg" aria-live="polite"></p>
 
-    <h3>BASE INSTRUCTIONS</h3>
-    <p style="font-size:11px;color:var(--dim);margin:0 0 8px;line-height:1.5;">
-      Persistent context sent with every request — JARVIS's equivalent of a CLAUDE.md. Encrypted along with your keys.
-    </p>
-    <textarea id="baseInstructions" rows="5" placeholder="e.g. I run a small SaaS business. Keep numbers in USD. Always flag if something is speculative." style="width:100%;background:var(--panel-2);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--mono);font-size:12px;outline:none;resize:vertical;"></textarea>
-    <button class="action" id="saveInstructionsBtn" style="margin-top:8px;">💾 SAVE INSTRUCTIONS</button>
+    <nav id="setMenu">
+      <button class="menu-row" data-open="profiles"><b>Profiles</b><span>Your details for filling in forms</span></button>
+      <button class="menu-row" data-open="web"><b>Websites</b><span>Trusted sites and web lookup</span></button>
+      <button class="menu-row" data-open="voice"><b>Voice</b><span>Listening, speaking and "Hey Jarvis"</span></button>
+      <button class="menu-row" data-open="memory"><b>Memory</b><span>What he remembers, and backups</span></button>
+      <button class="menu-row" data-open="personality"><b>Personality</b><span>Your instructions and what he's learned</span></button>
+      <button class="menu-row" data-open="display"><b>Display and model</b><span>Text, screen and which Claude answers</span></button>
+      <button class="menu-row" data-open="security"><b>Security</b><span>Connection, passcode and fingerprint</span></button>
+      <button class="menu-row" data-open="activity"><b>Activity</b><span>Costs, what he heard and the log</span></button>
+      <button class="action" id="lockBtn">LOCK NOW</button>
+    </nav>
 
-    <h3>MEMORY</h3>
-    <div class="toggle-row"><span>REMEMBER ACROSS CHATS</span><div class="switch" id="memoryToggle" role="switch" aria-label="Remember across chats" tabindex="0"></div></div>
-    <p class="note" id="memoryCount"></p>
-    <div id="memoryList"></div>
-    <label class="pick">Discussions</label>
-    <p class="note" id="talkCount"></p>
-    <div id="talkList"></div>
-    <button class="action" id="memoryBackup">BACK UP (ENCRYPTED FILE)</button>
-    <button class="action" id="memoryRestore">RESTORE FROM BACKUP</button>
-    <input type="file" id="memoryFile" accept=".json,application/json" hidden>
-    <div id="restoreBox" hidden>
-      <input id="restorePass" type="password" autocomplete="off" aria-label="Passcode used for this backup" placeholder="Passcode used for this backup" style="margin-top:8px;">
-      <button class="action" id="restoreGo">RESTORE</button>
-    </div>
-    <button class="action" id="memoryClear">DELETE ALL MEMORIES</button>
-    <p class="note" id="memoryMsg" aria-live="polite"></p>
+    <section class="set-page" data-page="profiles" data-title="Profiles" hidden>
+      <p class="note">When a page has a form, he asks whether to fill it in from one of these. They stay encrypted on this device. Claude sees only the labels, such as "Postal code", never your answers.</p>
+      <div id="profileList"></div>
+      <button class="action" id="profileNew">NEW PROFILE</button>
+      <form id="profileForm" autocomplete="off" hidden>
+        <label class="pick" for="profileName">Profile name</label>
+        <input id="profileName" type="text" maxlength="30" autocomplete="off" placeholder="Personal, Work…">
+        <label class="pick">Details</label>
+        <div id="profileRows"></div>
+        <button class="action" id="profileAdd" type="button">ADD A DETAIL</button>
+        <button class="action main" type="submit">SAVE PROFILE</button>
+        <button class="action" id="profileCancel" type="button">CANCEL</button>
+        <button class="action" id="profileDelete" type="button">DELETE PROFILE</button>
+        <p class="note">Leave a detail empty to skip it. Write dates as 1990-03-05.</p>
+      </form>
+      <p class="note" id="profileMsg" aria-live="polite"></p>
+    </section>
 
-    <h3>PERSONALITY</h3>
-    <div class="toggle-row"><span>LEARN MY STYLE</span><div class="switch" id="styleToggle"></div></div>
-    <p class="note" id="styleCount"></p>
-    <div id="styleList"></div>
-    <details id="styleMaybe" class="maybe" hidden><summary></summary><div></div></details>
-    <button class="action" id="styleClear">RESET PERSONALITY</button>
+    <section class="set-page" data-page="web" data-title="Websites" hidden>
+      <p class="note" id="addonState"></p>
+      <button class="action" id="addonSites" hidden>TRUSTED SITES</button>
+      <div class="toggle-row"><span>LIVE WEB LOOKUP</span><div class="switch on" id="webToggle"></div></div>
+    </section>
 
-    <h3>VOICE</h3>
-    <div class="toggle-row"><span>AUTO-SPEAK REPLIES</span><div class="switch on" id="autoSpeakToggle"></div></div>
-    <div class="toggle-row"><span>LISTEN LIVE (faster replies)</span><div class="switch" id="liveToggle"></div></div>
-    <div class="toggle-row"><span>"HEY JARVIS" (hands-free)</span><div class="switch" id="wakeToggle"></div></div>
-    <p class="note" id="wakeMsg" aria-live="polite"></p>
-    <label class="pick" for="wakeLevel">How easily he wakes</label>
-    <select class="pick-select" id="wakeLevel"></select>
-    <label class="pick" for="bluetoothPick">With a Bluetooth headset</label>
-    <select class="pick-select" id="bluetoothPick"></select>
-    <select id="voiceSelect" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--mono);font-size:12px;outline:none;margin-top:8px;">
-      <option value="21m00Tcm4TlvDq8ikWAM">Rachel (default)</option>
-    </select>
-    <button class="action" id="listVoicesBtn">🔍 REFRESH MY VOICES</button>
-    <label class="pick" for="voiceDelivery">Delivery</label>
-    <select class="pick-select" id="voiceDelivery"></select>
-    <button class="action" id="testVoiceBtn">▶ TEST VOICE</button>
-    <p class="note" id="testVoiceMsg" aria-live="polite"></p>
+    <section class="set-page" data-page="voice" data-title="Voice" hidden>
+      <h3>LISTENING</h3>
+      <div class="toggle-row"><span>"HEY JARVIS" (hands-free)</span><div class="switch" id="wakeToggle"></div></div>
+      <p class="note" id="wakeMsg" aria-live="polite"></p>
+      <label class="pick" for="wakeLevel">How easily he wakes</label>
+      <select class="pick-select" id="wakeLevel"></select>
+      <div class="toggle-row"><span>LISTEN LIVE (faster replies)</span><div class="switch" id="liveToggle"></div></div>
+      <label class="pick" for="bluetoothPick">With a Bluetooth headset</label>
+      <select class="pick-select" id="bluetoothPick"></select>
+      <label class="pick" for="speechModel">Understanding your speech</label>
+      <select class="pick-select" id="speechModel"></select>
+      <h3>SPEAKING</h3>
+      <div class="toggle-row"><span>AUTO-SPEAK REPLIES</span><div class="switch on" id="autoSpeakToggle"></div></div>
+      <label class="pick" for="voiceSelect">Voice</label>
+      <select class="pick-select" id="voiceSelect">
+        <option value="21m00Tcm4TlvDq8ikWAM">Rachel (default)</option>
+      </select>
+      <button class="action" id="listVoicesBtn">REFRESH MY VOICES</button>
+      <label class="pick" for="voiceDelivery">Delivery</label>
+      <select class="pick-select" id="voiceDelivery"></select>
+      <label class="pick" for="voiceModel">Voice model</label>
+      <select class="pick-select" id="voiceModel"></select>
+      <button class="action" id="testVoiceBtn">▶ TEST VOICE</button>
+      <p class="note" id="testVoiceMsg" aria-live="polite"></p>
+    </section>
 
-    <h3>MODELS</h3>
-    <label class="pick" for="claudeModel">Claude answers</label>
-    <select class="pick-select" id="claudeModel"></select>
-    <label class="pick" for="speechModel">Understanding your speech</label>
-    <select class="pick-select" id="speechModel"></select>
-    <label class="pick" for="voiceModel">JARVIS's voice</label>
-    <select class="pick-select" id="voiceModel"></select>
+    <section class="set-page" data-page="memory" data-title="Memory" hidden>
+      <div class="toggle-row"><span>REMEMBER ACROSS CHATS</span><div class="switch" id="memoryToggle" role="switch" aria-label="Remember across chats" tabindex="0"></div></div>
+      <p class="note" id="memoryCount"></p>
+      <div id="memoryList"></div>
+      <h3>DISCUSSIONS</h3>
+      <p class="note" id="talkCount"></p>
+      <div id="talkList"></div>
+      <h3>BACKUP</h3>
+      <p class="note">One encrypted file with his memories, personality and your profiles.</p>
+      <button class="action" id="memoryBackup">BACK UP</button>
+      <button class="action" id="memoryRestore">RESTORE FROM BACKUP</button>
+      <input type="file" id="memoryFile" accept=".json,application/json" hidden>
+      <div id="restoreBox" hidden>
+        <input id="restorePass" type="password" autocomplete="off" aria-label="Passcode used for this backup" placeholder="Passcode used for this backup" style="margin-top:8px;">
+        <button class="action" id="restoreGo">RESTORE</button>
+      </div>
+      <button class="action" id="memoryClear">DELETE ALL MEMORIES</button>
+      <p class="note" id="memoryMsg" aria-live="polite"></p>
+    </section>
 
-    <h3>DISPLAY</h3>
-    <div class="toggle-row"><span>SHOW RESPONSE TEXT</span><div class="switch on" id="textVisToggle"></div></div>
-    <div class="toggle-row"><span>KEEP SCREEN ON</span><div class="switch" id="awakeToggle"></div></div>
-    <p class="note" id="awakeMsg" aria-live="polite"></p>
+    <section class="set-page" data-page="personality" data-title="Personality" hidden>
+      <h3>YOUR INSTRUCTIONS</h3>
+      <p class="note">Sent with every request. Encrypted along with everything else.</p>
+      <textarea id="baseInstructions" class="wide" rows="6" aria-label="Your instructions" placeholder="e.g. Keep numbers in CAD. Always flag if something is speculative."></textarea>
+      <button class="action" id="saveInstructionsBtn">SAVE INSTRUCTIONS</button>
+      <h3>WHAT HE'S LEARNED</h3>
+      <div class="toggle-row"><span>LEARN MY STYLE</span><div class="switch" id="styleToggle"></div></div>
+      <p class="note" id="styleCount"></p>
+      <div id="styleList"></div>
+      <details id="styleMaybe" class="maybe" hidden><summary></summary><div></div></details>
+      <button class="action" id="styleClear">RESET PERSONALITY</button>
+    </section>
 
-    <h3>DATA</h3>
-    <div class="toggle-row"><span>LIVE WEB LOOKUP (finance)</span><div class="switch on" id="webToggle"></div></div>
+    <section class="set-page" data-page="display" data-title="Display and model" hidden>
+      <div class="toggle-row"><span>SHOW RESPONSE TEXT</span><div class="switch on" id="textVisToggle"></div></div>
+      <div class="toggle-row"><span>KEEP SCREEN ON</span><div class="switch" id="awakeToggle"></div></div>
+      <p class="note" id="awakeMsg" aria-live="polite"></p>
+      <label class="pick" for="claudeModel">Claude answers with</label>
+      <select class="pick-select" id="claudeModel"></select>
+    </section>
 
-    <h3>WEB PAGES</h3>
-    <p class="note" id="addonState"></p>
-    <button class="action" id="addonSites" hidden>APPROVED SITES</button>
+    <section class="set-page" data-page="security" data-title="Security" hidden>
+      <h3>CONNECTION</h3>
+      <div id="keysBox">
+        <p class="note">Encrypted on this device with your passcode. Only sent to Anthropic and ElevenLabs.</p>
+        <input id="anthropicKey" type="password" placeholder="Anthropic API key (sk-ant-…)" style="margin-bottom:8px;">
+        <input id="elevenKey" type="password" placeholder="ElevenLabs API key (voice in and out)">
+        <button class="action" id="saveKeysBtn">SAVE KEYS</button>
+      </div>
+      <div id="relayBox" hidden>
+        <p class="note" id="relayState"></p>
+        <button class="action" id="relayCodeBtn">COPY THIS PHONE'S CODE</button>
+        <textarea id="relayCode" class="code" rows="4" readonly hidden aria-label="This phone's relay code"></textarea>
+        <button class="action" id="relayTestBtn">CHECK CONNECTION</button>
+        <p class="note" id="relayMsg" aria-live="polite"></p>
+      </div>
+      <h3>SIGNING IN</h3>
+      <button class="action" id="changePassBtn">CHANGE PASSCODE</button>
+      <button class="action" id="fingerBtn">TURN ON FINGERPRINT UNLOCK</button>
+      <p class="note" id="fingerMsg" aria-live="polite"></p>
+      <label class="pick" for="stayPick">Ask me to sign in after</label>
+      <select class="pick-select" id="stayPick"></select>
+    </section>
 
-    <h3>COSTS</h3>
-    <div id="costSum"></div>
-    <div class="log" id="costLog"></div>
-    <p class="note">Worked out from list prices in US dollars, before tax. Characters or credits included in a plan are not subtracted.</p>
-
-    <h3>WHAT JARVIS HEARD</h3>
-    <div class="log" id="heardLog"></div>
-
-    <h3>TELEMETRY</h3>
-    <div class="log" id="log"></div>
+    <section class="set-page" data-page="activity" data-title="Activity" hidden>
+      <h3>COSTS</h3>
+      <div id="costSum"></div>
+      <div class="log" id="costLog"></div>
+      <p class="note">Worked out from list prices in US dollars, before tax. Characters or credits included in a plan are not subtracted.</p>
+      <h3>WHAT JARVIS HEARD</h3>
+      <div class="log" id="heardLog"></div>
+      <h3>LOG</h3>
+      <div class="log" id="log"></div>
+    </section>
   </div>
 
   <div class="lock" id="lock" role="dialog" aria-modal="true" aria-labelledby="lockTitle">
