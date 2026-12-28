@@ -1,0 +1,7 @@
+{
+  "name": "jarvis-relay",
+  "private": true,
+  "description": "Cloudflare's deploy tool, pinned.",
+  "scripts": { "deploy": "wrangler deploy" },
+  "devDependencies": { "wrangler": "4.177.0" }
+}

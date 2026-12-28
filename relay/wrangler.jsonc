@@ -1,0 +1,14 @@
+{
+  // The JARVIS relay. Cloudflare reads this file when it updates the relay from GitHub.
+  // Keys are not here: ANTHROPIC_KEY, ELEVEN_KEY and DEVICES are secrets kept in Cloudflare.
+  "name": "jarvis-relay",
+  "main": "relay.js",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": true,
+  "preview_urls": false,   // no second address where an unfinished version could be reached
+  "keep_vars": true,       // leave settings made in the dashboard, such as DAILY_LIMIT, alone
+  "secrets": { "required": ["ANTHROPIC_KEY", "ELEVEN_KEY", "DEVICES"] },   // refuse to update if one is missing
+  "d1_databases": [
+    { "binding": "DB", "database_name": "jarvis-relay", "database_id": "5e9d39a9-849c-439d-9015-11b2dd2594e1" }
+  ]
+}
