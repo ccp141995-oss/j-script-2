@@ -5,6 +5,7 @@
 const JARVIS = ['https://ccp141995-oss.github.io/j-script-2/', 'https://ccp141995-oss.github.io/j-script-2/index.html'];
 const TEXT_LIMIT = 14000, LINK_LIMIT = 80, LOAD_MS = 20000;
 const RISKY_LINK = /\b(log ?out|sign ?out|delete|remove|cancel|unsubscribe|buy|purchase|check ?out|pay|cart|donate|deactivate|close (my )?account)\b/i;
+const LAUNCHABLE = /^(tel:\+?\d{3,15}|sms:\+?\d{0,15}(\?body=[^#]*)?|mailto:[^#]*|intent:\/\/www\.google\.com\/maps\/dir\/\?[^#;]*#Intent;scheme=https;package=com\.google\.android\.apps\.maps;end|https:\/\/calendar\.google\.com\/calendar\/render\?[^#]*)$/;
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
 const getSites = async () => (await browser.storage.local.get('sites')).sites || [];   // [{ name, url, origin }]
@@ -208,6 +209,24 @@ const DO = {
     await Promise.race([opening, wait(2500)]);
     return { ok: true, readable, shown: true };
   },
+  // Opens the phone, messages, email, Maps or calendar app with something ready in it. Only those, and nothing is sent.
+  async launch(m, sender){
+    if(!LAUNCHABLE.test(m.url)) return { error: 'That is not something I can open in an app.' };
+    const { go: old } = await browser.storage.session.get('go'), page = browser.runtime.getURL('go.html');
+    const kept = old && await browser.tabs.get(old.tab).catch(() => null);
+    if(kept) await browser.tabs.remove(old.tab).catch(() => {});
+    const tab = await browser.tabs.create({ url: 'about:blank', active: false });
+    await browser.storage.session.set({ go: { url: m.url, label: m.label, tab: tab.id, jarvis: sender.tab.id } });
+    await browser.tabs.update(tab.id, { url: page, active: true });
+    await Promise.race([settle(tab.id), wait(2500)]);
+    // Firefox itself is asked to open it. If it won't, the page is still there: a tap anywhere on it does the same.
+    browser.tabs.update(tab.id, { url: m.url }).catch(() => {});
+    if(!m.url.startsWith('https:')) wait(2500).then(async () => {   // an error page came up instead: put ours back
+      const now = await browser.tabs.get(tab.id).catch(() => null);
+      if(now && now.url && !now.url.startsWith(page) && (await browser.storage.session.get('go')).go) await browser.tabs.update(tab.id, { url: page + '?back' });
+    }).catch(() => {});
+    return { ok: true };
+  },
   async show(){
     const work = await getWork();
     if(!work.tab) return { error: 'No page is open yet.' };
@@ -218,7 +237,9 @@ const DO = {
     const work = await getWork();
     const tab = work.tab && await browser.tabs.get(work.tab).catch(() => null);
     if(tab && !tab.active) await browser.tabs.remove(work.tab);   // never the page you are looking at
-    await browser.storage.session.remove(['work', 'ask']);
+    const { go } = await browser.storage.session.get('go');
+    if(go) await browser.tabs.remove(go.tab).catch(() => {});
+    await browser.storage.session.remove(['work', 'ask', 'go']);
     return { ok: true };
   },
   async sites(){ await browser.tabs.create({ url: browser.runtime.getURL('sites.html') }); return { ok: true }; }
@@ -227,6 +248,8 @@ const DO = {
 // Whether the page JARVIS opened is what you are looking at. He uses it to decide if his mic may stay on.
 async function inFront(){
   const work = await getWork(), asking = (await browser.storage.session.get('ask')).ask;
+  const { go } = await browser.storage.session.get('go'), going = go && await browser.tabs.get(go.tab).catch(() => null);
+  if(going && going.active) return { visible: !!(await browser.runtime.sendMessage({ looking: true }).catch(() => false)) };
   const map = work.map && await browser.tabs.get(work.map).catch(() => null);
   if(map && map.active) return { visible: null };   // your route: he can't tell more than that
   const tab = work.tab && await browser.tabs.get((asking && asking.tab) || work.tab).catch(() => null);
@@ -247,6 +270,16 @@ browser.runtime.onMessage.addListener((m, sender) => {
   if(sender.id === browser.runtime.id && (sender.url || '').startsWith(browser.runtime.getURL('sites.html')) && m && ['trusted', 'declined'].includes(m.answer)){ answered(m); return; }
   if(sender.id === browser.runtime.id && m && typeof m.pick === 'string' && sender.tab){   // a tap on the bar
     getWork().then(work => { if(work.tab === sender.tab.id && work.jarvis) browser.tabs.sendMessage(work.jarvis, { event: 'pick', site: m.pick.slice(0, 30) }).catch(() => {}); });
+    return;
+  }
+  if(sender.id === browser.runtime.id && (sender.url || '').startsWith(browser.runtime.getURL('go.html')) && m && typeof m.gone === 'string'){   // that page is finished with
+    browser.storage.session.get('go').then(async ({ go }) => {
+      if(!go) return;
+      if(m.gone === 'opened') { await browser.tabs.sendMessage(go.jarvis, { event: 'launched', site: m.tapped ? 'tap' : 'itself' }).catch(() => {}); return; }
+      await browser.storage.session.remove('go');
+      await browser.tabs.update(go.jarvis, { active: true }).catch(() => {});
+      await browser.tabs.remove(go.tab).catch(() => {});
+    });
     return;
   }
   // Only JARVIS's own page, in its main frame, may ask for anything.

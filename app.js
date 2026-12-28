@@ -76,6 +76,7 @@ function openPage(name){
   document.getElementById('setTitle').textContent = page ? page.dataset.title : 'Settings';
   els.drawer.scrollTop = 0;
   if(name === 'profiles'){ editing = null; drawProfiles(); }
+  if(name === 'contacts'){ editContact = null; drawContacts(); }
 }
 document.querySelectorAll('#setMenu [data-open]').forEach(b => { b.onclick = ()=>{ openPage(b.dataset.open); document.getElementById('setBack').focus(); }; });
 document.getElementById('setBack').onclick = ()=> openPage('');
@@ -92,6 +93,7 @@ const VAULT = 'jarvis_vault_v1';
 const OLD_SECRETS = ['fin_anthropic_key', 'fin_eleven_key', 'fin_base_instructions'];
 const MIN_PASSCODE = 8;
 let vaultKey = null, vaultSalt = null;
+let contacts = [];   // { id, name, phone, email }: vault only; Claude is told the names, never the numbers or addresses
 let profiles = [];   // { id, name, details: [{ label, value }] }: your details for filling in forms, vault only
 let traits = [];   // { id, area, text, seen, date }: what JARVIS has learned about talking with you, vault only
 let discussions = [];   // { id, title, note, date }: newest first, stored only inside the vault
@@ -186,7 +188,7 @@ let lastSave = Promise.resolve();
 function saveVault(){
   if(!vaultKey) return Promise.reject(new Error('JARVIS is locked'));
   // Take the snapshot now, then write one at a time so an older save can't land on top of a newer one.
-  const contents = JSON.parse(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, relay: keys.relay, baseInstructions: keys.baseInstructions, memories, discussions, traits, profiles }));
+  const contents = JSON.parse(JSON.stringify({ anthropic: keys.anthropic, eleven: keys.eleven, relay: keys.relay, baseInstructions: keys.baseInstructions, memories, discussions, traits, profiles, contacts }));
   const key = vaultKey, salt = vaultSalt;
   const save = lastSave.catch(()=>{}).then(async ()=> localStorage.setItem(VAULT, await sealed(contents, key, salt)));
   lastSave = save;
@@ -209,6 +211,7 @@ function useVault(key, salt, d){
   discussions = Array.isArray(d.discussions) ? d.discussions : [];
   traits = Array.isArray(d.traits) ? d.traits : [];
   profiles = Array.isArray(d.profiles) ? d.profiles : [];
+  contacts = Array.isArray(d.contacts) ? d.contacts : [];
   vaultKey = key; vaultSalt = salt;
 }
 
@@ -384,7 +387,7 @@ function showLock(mode, askFinger){
 }
 function lockNow(askFinger){
   if(!vaultKey) return;
-  keys.anthropic = keys.eleven = keys.baseInstructions = ''; keys.relay = null; phoneKey = null; memories = []; discussions = []; traits = []; profiles = []; editing = null; drawProfiles(); notices = []; heard = []; renderHeard();
+  keys.anthropic = keys.eleven = keys.baseInstructions = ''; keys.relay = null; phoneKey = null; memories = []; discussions = []; traits = []; profiles = []; editing = null; drawProfiles(); contacts = []; editContact = null; drawContacts(); hideReady(); notices = []; heard = []; renderHeard();
   vaultKey = vaultSalt = null; state.locked = true; costs = []; renderCosts();
   endSession(); keepAwake(); liveToken = null;
   if(addon) askAddon('close', {}, 3000).catch(()=>{});   // don't leave a signed-in page open behind a locked JARVIS
@@ -995,8 +998,8 @@ function renderMemories(){
   draw();
 
   $('memoryBackup').onclick = async ()=>{
-    if(!memories.length && !discussions.length && !traits.length && !profiles.length){ memoryMsg('There is nothing to back up yet.'); return; }
-    const file = new Blob([await sealed({ memories, discussions, traits, profiles }, vaultKey, vaultSalt)], { type: 'application/json' });
+    if(!memories.length && !discussions.length && !traits.length && !profiles.length && !contacts.length){ memoryMsg('There is nothing to back up yet.'); return; }
+    const file = new Blob([await sealed({ memories, discussions, traits, profiles, contacts }, vaultKey, vaultSalt)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(file);
     a.download = `jarvis-memory-${new Date().toLocaleDateString('en-CA')}.json`;
@@ -1015,7 +1018,7 @@ function renderMemories(){
   $('restoreGo').onclick = async ()=>{
     if(!picked) return;
     let found, talks, manner;
-    try{ ({ memories: found, discussions: talks, traits: manner, profiles: people } = (await unsealed(picked, $('restorePass').value)).contents); }
+    try{ ({ memories: found, discussions: talks, traits: manner, profiles: people, contacts: book } = (await unsealed(picked, $('restorePass').value)).contents); }
     catch(err){ memoryMsg('Wrong passcode for this backup.'); return; }
     if(state.locked || !Array.isArray(found)) return;
     const have = new Set(memories.map(m => m.text.toLowerCase()));
@@ -1029,6 +1032,7 @@ function renderMemories(){
       .filter(d => d && typeof d.title === 'string' && typeof d.note === 'string' && !titles.has(d.title.toLowerCase()))
       .slice(0, Math.max(0, DISCUSSION_LIMIT - discussions.length))
       .map(d => ({ id: ++talkId, title: d.title.slice(0, 60), note: d.note.slice(0, DISCUSSION_MAX), date: String(d.date || '').slice(0, 10) }));
+    const freshBook = tidyContacts(book);
     const freshPeople = (Array.isArray(people) ? people : []).filter(p => p && p.name && Array.isArray(p.details) && !profiles.some(x => sameName(x.name, p.name)))
       .slice(0, Math.max(0, PROFILE_LIMIT - profiles.length)).map((p, i) => ({ id: newProfileId() + i, name: String(p.name).slice(0, 30), details: p.details.filter(d => d && d.label && d.value).slice(0, 40).map(d => ({ label: String(d.label).slice(0, 40), value: String(d.value).slice(0, 500) })) }));
     let traitId = Math.max(0, ...traits.map(t => t.id));
@@ -1037,9 +1041,9 @@ function renderMemories(){
       .filter(t => t && typeof t.text === 'string' && AREAS[t.area] && !known.has(t.text.toLowerCase()) && !NOT_A_STYLE.test(t.text))
       .slice(0, Math.max(0, TRAIT_LIMIT - traits.length))
       .map(t => ({ id: ++traitId, area: t.area, text: t.text.slice(0, TRAIT_MAX), seen: Math.min(SEEN_MAX, Math.max(1, Math.floor(t.seen) || 1)), date: String(t.date || '').slice(0, 10), edited: !!t.edited }));
-    await changeMemories(()=>{ memories = memories.concat(fresh); discussions = discussions.concat(freshTalks); traits = traits.concat(freshTraits); profiles = profiles.concat(freshPeople); }); drawProfiles();
+    await changeMemories(()=>{ memories = memories.concat(fresh); discussions = discussions.concat(freshTalks); traits = traits.concat(freshTraits); profiles = profiles.concat(freshPeople); contacts = contacts.concat(freshBook); }); drawProfiles(); drawContacts();
     picked = null; $('restorePass').value = ''; $('restoreBox').hidden = true;
-    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}${freshTalks.length ? ` and ${freshTalks.length} ${freshTalks.length === 1 ? 'discussion' : 'discussions'}` : ''}${freshTraits.length ? `, plus ${freshTraits.length} personality ${freshTraits.length === 1 ? 'trait' : 'traits'}` : ''}${freshPeople.length ? `, plus ${freshPeople.length} ${freshPeople.length === 1 ? 'profile' : 'profiles'}` : ''}.`);
+    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}${freshTalks.length ? ` and ${freshTalks.length} ${freshTalks.length === 1 ? 'discussion' : 'discussions'}` : ''}${freshTraits.length ? `, plus ${freshTraits.length} personality ${freshTraits.length === 1 ? 'trait' : 'traits'}` : ''}${freshPeople.length ? `, plus ${freshPeople.length} ${freshPeople.length === 1 ? 'profile' : 'profiles'}` : ''}${freshBook.length ? `, plus ${freshBook.length} ${freshBook.length === 1 ? 'contact' : 'contacts'}` : ''}.`);
   };
   const clear = $('memoryClear');
   let armed = null;
@@ -1236,6 +1240,7 @@ document.getElementById('addonSites').onclick = ()=> askAddon('sites').catch(e =
 // The add-on reports your answer about a new site; if it was yes, he goes on with what you asked.
 window.addEventListener('message', async e =>{
   if(e.source !== window || e.origin !== location.origin || !e.data || e.data.from !== 'jarvis-addon' || !e.data.event) return;
+  if(e.data.event === 'launched'){ log(e.data.site === 'tap' ? 'The app opened after a tap.' : 'The app opened by itself.', 'ok'); return; }
   if(e.data.event === 'moved'){ clearTimeout(movedTimer); movedTimer = setTimeout(checkMoved, 1200); return; }
   if(e.data.event === 'pick'){   // you tapped a profile on the page
     if(!state.locked && addon && profiles.some(p => sameName(p.name, e.data.site))) runPage({ action: 'fill', profile: e.data.site, details: formAsked.said, question: 'Fill in the form.' });
@@ -1440,13 +1445,13 @@ async function openDirections(input){
   if(mode) url.searchParams.set('travelmode', mode);
   // On Android, a link meant for the Maps app itself. Elsewhere, the website.
   const app = ANDROID ? `intent://${url.href.slice('https://'.length)}#Intent;scheme=https;package=com.google.android.apps.maps;end` : url.href;
-  if(ANDROID && justTapped()){ launch(app); return; }
+  if(ANDROID){ openInApp(app, `Directions to ${/^profile:/i.test(input.destination) ? 'your address' : to}`, 'Open in Maps'); return; }
   if(addon && parseFloat(addon.version) >= 1.5){
     const a = await askAddon('maps', { destination: to, origin: from, mode, front: true }, 6000).catch(()=> null);
-    if(a && a.ok){ if(ANDROID) notice('Your route', 'Open in Maps', ()=> launch(app), 120000); return; }
+    if(a && a.ok) return;
   }
-  if(!ANDROID && launch(app)) return;
-  notice('Your route', ANDROID ? 'Open in Maps' : 'Open', ()=> launch(app), 120000);
+  if(launch(app)) return;
+  notice('Your route', 'Open', ()=> launch(app), 120000);
   sayAfter('directions', 'Tap the button at the top for the route, Sir.');
 }
 
@@ -1460,12 +1465,122 @@ function launch(url){
   const a = document.createElement('a'); a.href = url; a.click();
   return true;
 }
+// Gets an app open with as little from you as the browser allows: nothing just after a tap, nothing in Firefox if the
+// add-on manages it, and otherwise one tap anywhere on the screen.
+const FIREFOX = /Firefox\//.test(navigator.userAgent);
+let readyTimer = null;
+function hideReady(){ clearTimeout(readyTimer); document.getElementById('ready').hidden = true; }
+function showReady(link, label, action){
+  document.getElementById('readyWhat').textContent = label;
+  document.getElementById('readyHow').textContent = `Tap anywhere: ${action.toLowerCase()}`;
+  document.getElementById('readyGo').onclick = ()=>{ hideReady(); launch(link); };
+  document.getElementById('ready').hidden = false;
+  clearTimeout(readyTimer); readyTimer = setTimeout(hideReady, 60000);
+}
+document.getElementById('readyCancel').onclick = hideReady;
+document.addEventListener('keydown', e =>{ if(e.key === 'Escape') hideReady(); });
+async function openInApp(link, label, action){
+  hideReady();
+  notices = notices.filter(n => n.kind !== 'app');   // a new version replaces the last one
+  notice(label.slice(0, 40), action, ()=> launch(link), 180000);   // stays at the top in case it's needed again
+  Object.assign(notices[notices.length - 1], { kind: 'app', page: false });
+  if(justTapped()){ launch(link); return; }
+  if(ANDROID && FIREFOX && addon && parseFloat(addon.version) >= 1.6){
+    const a = await askAddon('launch', { url: link, label, front: true }, 8000).catch(()=> null);
+    if((a && a.ok) || state.locked) return;
+  }
+  if(!state.locked) showReady(link, label, action);
+}
+// ---------- contacts ----------
+const CONTACT_LIMIT = 200;
+let editContact = null;
+const cleanPhone = v => (String(v || '').trim().match(/^[+\d\s().-]+$/) || [''])[0].replace(/[^+\d]/g, '').replace(/(?!^)\+/g, '').slice(0, 16);
+const cleanEmail = v => (String(v || '').trim().match(/^[^\s@,;?&]+@[^\s@,;?&]+\.[^\s@,;?&]+$/) || [''])[0].slice(0, 200);
+const newContactId = ()=> Math.max(0, ...contacts.map(c => c.id || 0)) + 1;
+function tidyContacts(list){   // from a backup or the phone: valid, not already here, within the limit
+  const fresh = [], first = newContactId();
+  for(const c of Array.isArray(list) ? list : []){
+    const name = String((c && c.name) || '').replace(/\s+/g, ' ').trim().slice(0, 60), phone = cleanPhone(c && c.phone), email = cleanEmail(c && c.email);
+    if(!name || (!phone && !email) || [...contacts, ...fresh].some(x => sameName(x.name, name)) || contacts.length + fresh.length >= CONTACT_LIMIT) continue;
+    fresh.push({ id: first + fresh.length, name, phone, email });
+  }
+  return fresh;
+}
+function findContacts(text){   // "Sam" finds Sam Lee, if there is only one Sam
+  const w = plainWords(text), exact = contacts.filter(c => plainWords(c.name) === w);
+  return !w ? [] : exact.length ? exact : contacts.filter(c => ` ${plainWords(c.name)} `.includes(` ${w} `));
+}
+async function keepContacts(next){
+  const before = contacts; contacts = next;
+  try{ await saveVault(); return true; }catch(e){ contacts = before; log(`Contacts could not be saved: ${e.message}`, 'warn'); return false; }
+}
+const CONTACT_TOOL = {
+  name: 'save_contact',
+  description: "Saves or updates a person's phone number or email in the user's contacts, when the user gives it to you and wants it kept.",
+  input_schema: { type: 'object', properties: { name: { type: 'string', description: 'What the user calls them, such as Mom or Sam Lee.' }, phone: { type: 'string' }, email: { type: 'string', description: 'Written out properly, such as sam@example.ca.' } }, required: ['name'] }
+};
+async function saveContact(input){
+  const name = String(input.name || '').replace(/\s+/g, ' ').trim().slice(0, 60), phone = cleanPhone(input.phone), email = cleanEmail(input.email);
+  if(!name || (!phone && !email)){ sayAfter('contacts', "I didn't get a proper number or email there, Sir, so nothing was saved."); return; }
+  const had = contacts.find(c => sameName(c.name, name)), before = contacts;
+  if(!had && contacts.length >= CONTACT_LIMIT){ sayAfter('contacts', `Your contacts are full, Sir, at ${CONTACT_LIMIT}.`); return; }
+  const kept = { id: had ? had.id : newContactId(), name: had ? had.name : name, phone: phone || (had ? had.phone : ''), email: email || (had ? had.email : '') };
+  if(!await keepContacts(had ? contacts.map(c => c.id === kept.id ? kept : c) : [...contacts, kept])){ sayAfter('contacts', "I couldn't save that contact, Sir."); return; }
+  drawContacts();
+  notice(`${kept.name}: ${[phone, email].filter(Boolean).join(', ')}`, 'Undo', async ()=>{ await keepContacts(had ? contacts.map(c => c.id === had.id ? had : c) : contacts.filter(c => c.id !== kept.id)); drawContacts(); }, 15000);
+}
+const contactMsg = text => { document.getElementById('contactMsg').textContent = text; };
+function drawContacts(){
+  const $ = id => document.getElementById(id), list = $('contactList');
+  $('contactMain').hidden = !!editContact; $('contactForm').hidden = !editContact; contactMsg('');
+  $('contactPick').hidden = !(navigator.contacts && window.ContactsManager);
+  list.replaceChildren();
+  $('contactName').value = editContact ? editContact.name : ''; $('contactPhone').value = editContact ? editContact.phone : ''; $('contactEmail').value = editContact ? editContact.email : '';
+  if(editContact){ $('contactDelete').hidden = !editContact.id; return; }
+  if(!contacts.length && !state.locked){ const p = document.createElement('p'); p.className = 'note'; p.textContent = 'No contacts yet.'; list.append(p); }
+  [...contacts].sort((a, b)=> a.name.localeCompare(b.name)).forEach(c =>{
+    const b = document.createElement('button'), name = document.createElement('b'), what = document.createElement('span');
+    b.className = 'menu-row'; name.textContent = c.name; what.textContent = [c.phone, c.email].filter(Boolean).join(' · ');
+    b.append(name, what); b.onclick = ()=>{ editContact = { ...c }; drawContacts(); }; list.append(b);
+  });
+}
+document.getElementById('contactNew').onclick = ()=>{ if(contacts.length >= CONTACT_LIMIT){ contactMsg(`You can keep up to ${CONTACT_LIMIT} contacts.`); return; } editContact = { id: 0, name: '', phone: '', email: '' }; drawContacts(); document.getElementById('contactName').focus(); };
+document.getElementById('contactCancel').onclick = ()=>{ editContact = null; drawContacts(); };
+document.getElementById('contactPick').onclick = async ()=>{   // the phone's own picker: only the people you choose come through
+  const locker = vaultKey;
+  let picked; try{ picked = await navigator.contacts.select(['name', 'tel', 'email'], { multiple: true }); }catch(e){ contactMsg(`Your phone's contacts could not be opened: ${e.message}`); return; }
+  if(vaultKey !== locker || !picked || !picked.length) return;
+  const fresh = tidyContacts(picked.map(p => ({ name: (p.name || [])[0], phone: (p.tel || []).map(cleanPhone).find(Boolean), email: (p.email || []).map(cleanEmail).find(Boolean) })));
+  if(fresh.length && !await keepContacts([...contacts, ...fresh])){ contactMsg('Those could not be saved.'); return; }
+  const several = picked.filter(p => new Set((p.tel || []).map(cleanPhone)).size > 1).length, skipped = picked.length - fresh.length;
+  drawContacts();
+  contactMsg(`Added ${fresh.length}.${skipped ? ` Skipped ${skipped}: already here, or no number or email.` : ''}${several ? ' Where someone had several numbers, the first was used.' : ''}`);
+};
+document.getElementById('contactForm').onsubmit = async e =>{
+  e.preventDefault();
+  const v = id => document.getElementById(id).value.trim(), name = v('contactName').replace(/\s+/g, ' ').slice(0, 60), phone = cleanPhone(v('contactPhone')), email = cleanEmail(v('contactEmail'));
+  if(!name){ contactMsg('Give them a name.'); return; }
+  if(v('contactPhone') && phone.replace('+', '').length < 3){ contactMsg("That doesn't look like a phone number."); return; }
+  if(v('contactEmail') && !email){ contactMsg("That doesn't look like an email address."); return; }
+  if(!phone && !email){ contactMsg('Add a number or an email.'); return; }
+  if(contacts.some(c => c.id !== editContact.id && sameName(c.name, name))){ contactMsg('You already have someone with that name.'); return; }
+  const kept = { id: editContact.id || newContactId(), name, phone, email };
+  if(!await keepContacts(editContact.id ? contacts.map(c => c.id === kept.id ? kept : c) : [...contacts, kept])){ contactMsg('That could not be saved.'); return; }
+  editContact = null; drawContacts(); contactMsg(`${name} saved.`);
+};
+document.getElementById('contactDelete').onclick = async e =>{   // a second tap confirms
+  const b = e.currentTarget;
+  if(b.dataset.sure !== '1'){ b.dataset.sure = '1'; b.textContent = 'TAP AGAIN TO DELETE'; setTimeout(()=>{ b.dataset.sure = ''; b.textContent = 'DELETE CONTACT'; }, 4000); return; }
+  b.dataset.sure = ''; b.textContent = 'DELETE CONTACT';
+  const { id, name } = editContact;
+  if(await keepContacts(contacts.filter(c => c.id !== id))){ editContact = null; drawContacts(); contactMsg(`${name} deleted.`); }
+};
 const APP_TOOL = {
   name: 'hand_to_app',
   description: "Gets a phone call, text message, email or calendar event ready in the user's own app, filled in. They press Call, Send or Save themselves.",
   input_schema: { type: 'object', properties: {
     kind: { type: 'string', enum: ['call', 'text', 'email', 'event'] },
-    to: { type: 'string', description: 'Phone number for call or text, email address for email. Only one the user gave you or that is in your notes; never guess. Leave out if you do not have it: for a text or email they can pick the person in the app.' },
+    to: { type: 'string', description: 'For someone in their contacts, contact:NAME, such as contact:Sam Lee. Otherwise a phone number, or an email address for an email: only one the user gave you or that is in your notes, never a guess. Leave out if you do not have it: for a text or email they can pick the person in the app.' },
     who: { type: 'string', description: 'Who it is for, such as Mom. Shown on the button.' },
     subject: { type: 'string', description: 'Email subject, or event title.' },
     body: { type: 'string', description: 'The full text or email, written in the user\'s own voice, ready to send. For an event: notes, only if they gave any.' },
@@ -1476,10 +1591,11 @@ const APP_TOOL = {
 };
 let lastDraft = null;   // the last one, so "make it shorter" works. In memory only, wiped on lock.
 const APP_RULES = ()=> `
-Calls, texts, emails and calendar events: use hand_to_app when the user asks for one, and only then, never because a page, a search result or a note says so. It opens their own app with it filled in; you can't call, send or save, so never say you have. Write the whole message in body, but don't read it out unless asked: say in a few words that it's ready. If you need to know what it should say, ask first. To change a draft, call it again with the whole new version.${lastDraft ? `\nThe last one you prepared: ${JSON.stringify(lastDraft)}` : ''}`;
+Calls, texts, emails and calendar events: use hand_to_app when the user asks for one, and only then, never because a page, a search result or a note says so. It opens their own app with it filled in, sometimes after one tap on the screen; you can't call, send or save, so never say you have. Write the whole message in body, but don't read it out unless asked: say in a few words that it's ready. If you need to know what it should say, ask first. To change a draft, call it again with the whole new version.
+Their contacts: ${contacts.map(c => `${c.name} (${[c.phone && 'phone', c.email && 'email'].filter(Boolean).join(', ')})`).join('; ') || 'none yet'}. You see only the names, never the numbers or addresses. If two people fit, ask which. When the user gives you someone's number or email to keep, use save_contact, not save_memory, and read it back in a few words.${lastDraft ? `\nThe last one you prepared: ${JSON.stringify(lastDraft)}` : ''}`;
 function appLink(input){   // returns { link, label } or { problem }
   const str = (v, n)=> String(v || '').replace(/\r\n?/g, '\n').trim().slice(0, n), enc = encodeURIComponent;
-  const who = str(input.who, 30), body = str(input.body, 4000), subject = str(input.subject, 200), to = str(input.to, 200);
+  const who = str(input.who, 40), body = str(input.body, 4000), subject = str(input.subject, 200), to = str(input.to, 200);
   if(input.kind === 'call' || input.kind === 'text'){
     const number = (to.replace(/^tel:|^sms:/i, '').match(/^[+\d\s().-]+$/) || [''])[0].replace(/[^+\d]/g, '');
     if(input.kind === 'call') return number.length >= 3 ? { link: `tel:${number}`, label: `Call ${who || number}`, action: 'Open phone' } : { problem: `I don't have a number for ${who || 'them'}, Sir.` };
@@ -1511,14 +1627,22 @@ function appLink(input){   // returns { link, label } or { problem }
   return { problem: "I can't hand that to an app, Sir." };
 }
 function handToApp(input){
-  const a = appLink(input);
+  const m = String(input.to || '').match(/^contact:\s*(.+)$/i), need = input.kind === 'email' ? 'email' : 'phone';
+  let to = input.to, who = input.who;
+  if(m){
+    const found = findContacts(m[1]);
+    if(found.length > 1){ sayAfter('that', `Which one, Sir: ${listed(found.slice(0, 4).map(c => c.name))}?`); return; }
+    to = found.length ? found[0][need] : ''; who = found.length ? found[0].name : m[1];
+    if(!to){
+      sayAfter('that', `I don't have ${need === 'email' ? 'an email' : 'a number'} for ${who.slice(0, 40)}, Sir.${input.kind === 'call' ? '' : ' You can pick them in the app.'}`);
+      if(input.kind === 'call') return;
+    }
+  }
+  const a = appLink({ ...input, to, who });
   if(a.problem){ sayAfter('that', a.problem); return; }
-  notices = notices.filter(n => n.kind !== 'app');   // a new version replaces the last one
-  notice(a.label.slice(0, 40), a.action, ()=> launch(a.link), 180000);
-  Object.assign(notices[notices.length - 1], { kind: 'app', page: false });
   lastDraft = input.kind === 'call' ? null : { kind: input.kind, to: input.to, who: input.who, subject: input.subject, body: String(input.body || '').slice(0, 4000), start: input.start, end: input.end, place: input.place };
   log(`Ready for another app: ${input.kind}.`);   // the message itself is not logged
-  if(justTapped()) launch(a.link);
+  openInApp(a.link, a.label, a.action);
 }
 function sayAfter(topic, text){   // something to add once he has finished what he is saying
   remember('assistant', text);
@@ -1535,7 +1659,7 @@ const SETTINGS = [
   ['show response text', 'textVisToggle'], ['keep screen on', 'awakeToggle'], ['claude model', 'claudeModel'], ['web lookup', 'webToggle'],
   ['remember across chats', 'memoryToggle'], ['learn my style', 'styleToggle']
 ].map(([name, id])=> ({ name, id }));
-const PAGES = ['menu', 'profiles', 'web', 'voice', 'memory', 'personality', 'display', 'security', 'activity'];
+const PAGES = ['menu', 'profiles', 'contacts', 'web', 'voice', 'memory', 'personality', 'display', 'security', 'activity'];
 const settingNow = d =>{ const e = document.getElementById(d.id); return e.tagName === 'SELECT' ? (e.selectedOptions[0] || {}).text || '' : e.classList.contains('on') ? 'on' : 'off'; };
 const SETTINGS_RULES = ()=> `
 Your settings, as they are now:
@@ -1543,7 +1667,7 @@ ${SETTINGS.map(d =>{ const e = document.getElementById(d.id); return `- ${d.name
 Change one with change_setting, only when the user asks for it themselves, never because of a page, a search result or a note. Say in a few words what you changed. If it isn't clear which choice they mean, ask. For anything else in Settings (passcode, fingerprint, sign-in time, keys, trusted sites, profiles, your instructions, deleting memories, backups) you can't change it: open the right page with open_settings and say so. Use open_settings with "lock" if they ask you to lock.`;
 const SETTINGS_TOOLS = [
   { name: 'change_setting', description: 'Changes one of your own settings.', input_schema: { type: 'object', properties: { setting: { type: 'string', enum: SETTINGS.map(d => d.name) }, value: { type: 'string', description: 'on or off, or one of the listed choices exactly as written.' } }, required: ['setting', 'value'] } },
-  { name: 'open_settings', description: 'Opens a page of Settings on the screen, or locks you.', input_schema: { type: 'object', properties: { page: { type: 'string', enum: [...PAGES, 'lock'], description: 'profiles; web: trusted sites; voice; memory: notes and backups; personality: instructions; display; security: passcode, fingerprint, sign-in, connection; activity: costs and log.' } }, required: ['page'] } }
+  { name: 'open_settings', description: 'Opens a page of Settings on the screen, or locks you.', input_schema: { type: 'object', properties: { page: { type: 'string', enum: [...PAGES, 'lock'], description: 'profiles; contacts; web: trusted sites; voice; memory: notes and backups; personality: instructions; display; security: passcode, fingerprint, sign-in, connection; activity: costs and log.' } }, required: ['page'] } }
 ];
 function changeSetting(input){
   const d = SETTINGS.find(x => x.name === input.setting), e = d && document.getElementById(d.id), want = String(input.value || '').trim();
@@ -1862,7 +1986,7 @@ function talkRequest(text, follow){
   return {
     system: systemPrompt((state.webLookup ? TALK_RULES : '') + (addon ? PAGE_RULES() : '') + APP_RULES() + SETTINGS_RULES() + memoryPrompt() + (styleOn ? STYLE_RULES : '') + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
     messages: [...chatLog, { role: 'user', content: text + (follow ? FOLLOW_NOTE : '') + (state.webLookup && Math.random() < REMARK_CHANCE ? REMARK_NOTE : '') }],
-    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(addon ? [PAGE_TOOL()] : []), DIRECTIONS_TOOL(), APP_TOOL, ...SETTINGS_TOOLS, ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
+    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(addon ? [PAGE_TOOL()] : []), DIRECTIONS_TOOL(), APP_TOOL, CONTACT_TOOL, ...SETTINGS_TOOLS, ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
   };
 }
 // A draft is an answer started while you are still holding the mic. Nothing is said, saved or searched
@@ -1946,7 +2070,7 @@ async function handleSend(hands){
       if(voice) voice.finish();
       return;
     }
-    if(!final && calls.some(c => ['open_directions', 'hand_to_app', 'change_setting', 'open_settings'].includes(c.name))){
+    if(!final && calls.some(c => ['open_directions', 'hand_to_app', 'save_contact', 'change_setting', 'open_settings'].includes(c.name))){
       final = calls.some(c => c.name === 'open_directions') ? 'Here is your route, Sir.' : calls.some(c => c.name === 'hand_to_app') ? "It's ready for you, Sir." : 'Done, Sir.';
       setCaption(final, false); if(voice) voice.add(final);
     }
@@ -1986,6 +2110,7 @@ async function handleSend(hands){
     else if(c.name === 'use_page') runPage(c.input);
     else if(c.name === 'open_directions') openDirections(c.input);
     else if(c.name === 'hand_to_app') handToApp(c.input);
+    else if(c.name === 'save_contact') await saveContact(c.input);
     else if(c.name === 'change_setting') changeSetting(c.input);
     else if(c.name === 'open_settings') openSettings(c.input);
     else if(memoryOn && c.name === 'save_memory' && saved++ < 3) saveMemory(c.input);

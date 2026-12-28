@@ -13,3 +13,7 @@ li div{flex:1;min-width:0;overflow-wrap:anywhere} li small{display:block;color:#
 #host{font-size:24px;line-height:1.3;color:#fff;overflow-wrap:anywhere;padding:16px;border:1px solid #6a4dff;border-radius:6px;background:#120e22}
 #ask button{width:100%;margin-bottom:10px} .quiet{background:none;border-color:#3a2f66}
 summary{padding:14px 0;cursor:pointer;border-top:1px solid #241d42}
+.go{display:flex;flex-direction:column;min-height:100vh}
+.go #open{flex:1;border:0;border-radius:0;background:#0d0a1a;font-size:16px;color:#b3abd6}
+.go #open b{display:block;margin-bottom:10px;font-size:24px;line-height:1.3;color:#fff;overflow-wrap:anywhere}
+.go #cancel{margin:12px 16px 20px;min-height:48px}

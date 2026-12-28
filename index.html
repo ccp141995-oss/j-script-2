@@ -122,6 +122,11 @@
   .mem button{width:40px;height:40px;flex-shrink:0;border-radius:6px;background:var(--panel-2);border:1px solid var(--border);color:var(--text);font-size:15px;cursor:pointer;}
 
   /* ---------- passcode lock ---------- */
+  #ready{position:fixed;inset:0;z-index:28;display:flex;flex-direction:column;background:rgba(5,4,13,.94);}
+  #ready[hidden]{display:none;}
+  #readyGo{flex:1;padding:24px;background:none;border:none;color:rgba(230,225,255,.8);font-family:var(--sans);font-size:16px;cursor:pointer;}
+  #readyGo b{display:block;margin-bottom:10px;font-size:26px;line-height:1.3;font-weight:600;color:#fff;overflow-wrap:anywhere;}
+  #readyCancel{min-height:52px;margin:0 20px calc(24px + env(safe-area-inset-bottom));background:var(--panel-2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--sans);font-size:16px;cursor:pointer;}
   .lock{position:fixed;inset:0;z-index:30;display:none;align-items:center;justify-content:center;background:rgba(5,4,13,.82);padding:20px;}
   .lock.on{display:flex;}
   .lock form{width:100%;max-width:360px;display:flex;flex-direction:column;gap:12px;background:var(--panel);border:1px solid var(--border);border-radius:16px;padding:22px;}
@@ -156,7 +161,7 @@
   .detail{display:flex;gap:6px;margin-bottom:8px;}
   .detail input:first-child{flex:0 0 38%;min-width:0;} .detail input:nth-child(2){flex:1;min-width:0;}
   .detail button{width:40px;flex-shrink:0;background:none;border:1px solid var(--border);border-radius:6px;color:var(--text);cursor:pointer;}
-  .drawer .detail input[type=text], .drawer #profileName[type=text]{font-family:var(--sans);font-size:14px;}
+  .drawer .detail input[type=text], .drawer #profileName[type=text], .drawer #contactForm input[type=text]{font-family:var(--sans);font-size:14px;}
   .wide{width:100%;box-sizing:border-box;background:var(--panel-2);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:9px 10px;font-family:var(--sans);font-size:14px;line-height:1.4;outline:none;resize:vertical;}
   .drawer h3{font-family:var(--mono);font-size:11px;letter-spacing:2px;color:var(--dim);margin:16px 0 8px;}
   .drawer h3{color:rgba(230,225,255,.7);}
@@ -231,6 +236,7 @@
 
     <nav id="setMenu">
       <button class="menu-row" data-open="profiles"><b>Profiles</b><span>Your details for filling in forms</span></button>
+      <button class="menu-row" data-open="contacts"><b>Contacts</b><span>People he can call, text and email</span></button>
       <button class="menu-row" data-open="web"><b>Websites</b><span>Trusted sites and web lookup</span></button>
       <button class="menu-row" data-open="voice"><b>Voice</b><span>Listening, speaking and "Hey Jarvis"</span></button>
       <button class="menu-row" data-open="memory"><b>Memory</b><span>What he remembers, and backups</span></button>
@@ -257,6 +263,27 @@
         <p class="note">Leave a detail empty to skip it. Write dates as 1990-03-05.</p>
       </form>
       <p class="note" id="profileMsg" aria-live="polite"></p>
+    </section>
+
+    <section class="set-page" data-page="contacts" data-title="Contacts" hidden>
+      <div id="contactMain">
+        <p class="note">Say "text Sam I'm running late". These stay encrypted on this device. Claude sees only the names, unless you say a number or email out loud.</p>
+        <button class="action" id="contactPick" hidden>CHOOSE FROM MY PHONE</button>
+        <button class="action" id="contactNew">ADD BY HAND</button>
+        <div id="contactList"></div>
+      </div>
+      <form id="contactForm" autocomplete="off" hidden>
+        <label class="pick" for="contactName">Name</label>
+        <input id="contactName" type="text" maxlength="60" autocomplete="off" placeholder="Mom, Sam Lee…">
+        <label class="pick" for="contactPhone">Phone</label>
+        <input id="contactPhone" type="text" inputmode="tel" maxlength="30" autocomplete="off">
+        <label class="pick" for="contactEmail">Email</label>
+        <input id="contactEmail" type="text" inputmode="email" autocapitalize="off" maxlength="200" autocomplete="off">
+        <button class="action main" type="submit">SAVE CONTACT</button>
+        <button class="action" id="contactCancel" type="button">CANCEL</button>
+        <button class="action" id="contactDelete" type="button">DELETE CONTACT</button>
+      </form>
+      <p class="note" id="contactMsg" aria-live="polite"></p>
     </section>
 
     <section class="set-page" data-page="web" data-title="Websites" hidden>
@@ -299,7 +326,7 @@
       <p class="note" id="talkCount"></p>
       <div id="talkList"></div>
       <h3>BACKUP</h3>
-      <p class="note">One encrypted file with his memories, personality and your profiles.</p>
+      <p class="note">One encrypted file with his memories, personality, your profiles and contacts.</p>
       <button class="action" id="memoryBackup">BACK UP</button>
       <button class="action" id="memoryRestore">RESTORE FROM BACKUP</button>
       <input type="file" id="memoryFile" accept=".json,application/json" hidden>
@@ -365,6 +392,11 @@
       <h3>LOG</h3>
       <div class="log" id="log"></div>
     </section>
+  </div>
+
+  <div id="ready" role="dialog" aria-modal="true" aria-labelledby="readyWhat" hidden>
+    <button id="readyGo"><b id="readyWhat"></b><span id="readyHow"></span></button>
+    <button id="readyCancel">Cancel</button>
   </div>
 
   <div class="lock" id="lock" role="dialog" aria-modal="true" aria-labelledby="lockTitle">
