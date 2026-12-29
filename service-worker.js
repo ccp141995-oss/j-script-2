@@ -22,7 +22,7 @@ self.addEventListener('fetch', (e) => {
   e.respondWith((async () => {
     try {
       const res = await fetch(e.request.url, { cache: 'no-cache' });
-      if (res.ok) { const copy = res.clone(); e.waitUntil(caches.open(CACHE).then((c) => c.put(e.request.url, copy))); }
+      if (res.ok && !new URL(e.request.url).search) { const copy = res.clone(); e.waitUntil(caches.open(CACHE).then((c) => c.put(e.request.url, copy))); }
       return res;
     } catch (err) {
       const cached = await caches.match(e.request, { ignoreSearch: true });

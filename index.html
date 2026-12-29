@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://jarvis-relay.rickbob446.workers.dev wss://api.elevenlabs.io; manifest-src 'self'; worker-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://jarvis-relay.rickbob446.workers.dev wss://api.elevenlabs.io https://accounts.spotify.com https://api.spotify.com; manifest-src 'self'; worker-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="jarvis-relay" content="https://jarvis-relay.rickbob446.workers.dev">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
@@ -157,6 +157,10 @@
   #setBack{margin-left:-14px;font-size:28px;line-height:1;}
   .menu-row{display:block;width:100%;text-align:left;padding:12px 2px;background:none;border:none;border-bottom:1px solid var(--border);color:var(--text);font-family:var(--sans);cursor:pointer;}
   .menu-row b{display:block;font-size:15px;font-weight:600;}
+  .routine{display:flex;align-items:center;gap:12px;padding:12px 2px;border-bottom:1px solid var(--border);font-size:15px;}
+  .routine div{flex:1;min-width:0;overflow-wrap:anywhere;}
+  .routine span{display:block;margin-top:2px;font-size:13px;color:rgba(230,225,255,.7);}
+  .routine button{flex:none;min-height:44px;padding:0 12px;background:none;border:1px solid var(--border);border-radius:8px;color:var(--text);font:inherit;font-size:13px;cursor:pointer;}
   .menu-row span{display:block;margin-top:2px;font-size:13px;color:rgba(230,225,255,.7);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
   #setMenu .action{margin-top:16px;}
   .detail{display:flex;gap:6px;margin-bottom:8px;}
@@ -240,6 +244,7 @@
       <button class="menu-row" data-open="profiles"><b>Profiles</b><span>Your details for filling in forms</span></button>
       <button class="menu-row" data-open="contacts"><b>Contacts</b><span>People he can call, text and email</span></button>
       <button class="menu-row" data-open="web"><b>Websites</b><span>Trusted sites and web lookup</span></button>
+      <button class="menu-row" data-open="music"><b>Music</b><span>Spotify</span></button>
       <button class="menu-row" data-open="voice"><b>Voice</b><span>Listening, speaking and "Hey Jarvis"</span></button>
       <button class="menu-row" data-open="memory"><b>Memory</b><span>What he remembers, and backups</span></button>
       <button class="menu-row" data-open="personality"><b>Personality</b><span>Your instructions and what he's learned</span></button>
@@ -248,6 +253,20 @@
       <button class="menu-row" data-open="activity"><b>Activity</b><span>Costs, what he heard and the log</span></button>
       <button class="action" id="lockBtn">LOCK NOW</button>
     </nav>
+
+    <section class="set-page" data-page="music" data-title="Music" hidden>
+      <p class="note" id="musicMsg" aria-live="polite"></p>
+      <div id="musicSetup">
+        <p class="note">Needs Spotify Premium. Make a free app at developer.spotify.com/dashboard, tick Web API, and give it this Redirect URI:</p>
+        <p class="note" id="musicBack" style="user-select:all;overflow-wrap:anywhere;"></p>
+        <button class="action" id="musicCopy">COPY THE ADDRESS</button>
+        <label class="pick" for="musicId">Client ID (never the Client Secret)</label>
+        <input id="musicId" type="text" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button class="action main" id="musicOn">CONNECT SPOTIFY</button>
+      </div>
+      <p class="note">He can play, pause, skip, change the volume and see your playlists. He can't change your library or your account.</p>
+      <button class="action" id="musicOff" hidden>DISCONNECT</button>
+    </section>
 
     <section class="set-page" data-page="briefs" data-title="News briefs" hidden>
       <p class="note">A short summary of the main Bloomberg and CNBC stories, on days the New York market is open. It waits on the home screen: tap it, or ask for "my brief". Hearing the same one again is free.</p>
@@ -302,6 +321,11 @@
       <p class="note" id="addonState"></p>
       <button class="action" id="addonSites" hidden>TRUSTED SITES</button>
       <div class="toggle-row"><span>LIVE WEB LOOKUP</span><div class="switch on" id="webToggle"></div></div>
+      <div class="toggle-row"><span>CHEAPER LOOKUPS</span><div class="switch on" id="cheapToggle"></div></div>
+      <p class="note">Uses a small Claude model to look things up, for about a third of the price. Turn it off if answers get worse.</p>
+      <h3>ROUTINES</h3>
+      <p class="note">After JARVIS opens or searches a site, say "save that as a routine called check my orders". From then on, just say "check my orders". Routines can only open, search and read.</p>
+      <div id="routineList"></div>
     </section>
 
     <section class="set-page" data-page="voice" data-title="Voice" hidden>

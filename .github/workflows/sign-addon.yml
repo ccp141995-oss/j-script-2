@@ -32,7 +32,9 @@ jobs:
         run: npm ci --prefix tools --ignore-scripts --no-audit --no-fund
       - name: Check the add-on
         if: steps.keys.outputs.ready == 'true'
-        run: tools/node_modules/.bin/web-ext lint --source-dir addon --self-hosted --warnings-as-errors --no-config-discovery
+        run: |   # any error stops it, and so does any warning outside addon/pdfjs, which is Mozilla's own PDF reader unchanged
+          tools/node_modules/.bin/web-ext lint --source-dir addon --self-hosted --no-config-discovery --output json > lint.json || true
+          node tools/lint-result.mjs lint.json
       - name: Sign
         if: steps.keys.outputs.ready == 'true'
         env:

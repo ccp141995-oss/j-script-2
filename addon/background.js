@@ -6,8 +6,8 @@ const JARVIS = ['https://ccp141995-oss.github.io/j-script-2/', 'https://ccp14199
 const TEXT_LIMIT = 14000, LINK_LIMIT = 80, LOAD_MS = 20000;
 const RISKY_LINK = /\b(log ?out|sign ?out|delete|remove|cancel|unsubscribe|buy|purchase|check ?out|pay|cart|donate|deactivate|close (my )?account)\b/i;
 // For a link you named yourself: a product called "golf cart cover" is fine, a link that would do something is not.
-const DOES = /^(log-?out|sign-?out|delete|remove|cancel|unsubscribe|subscribe|check-?out|buy|buy-?now|purchase|pay|payment|donate|deactivate|add-?to-?cart)$/i;
-const spokenRisk = (name, url) => (name.length < 30 && RISKY_LINK.test(name) && !/^(?!.*\b(add|remove|check|buy)\b).*\b(cart|basket)\b/i.test(name)) || url.pathname.split('/').some(p => DOES.test(p.replace(/_/g, '-'))) || [...url.searchParams].some(([k, v]) => /^(action|do|cmd|op|task)$/i.test(k) && RISKY_LINK.test(v.replace(/[_-]+/g, ' ')));
+const DOES = /^((delete|remove|cancel|close|deactivate|end)-?(my-?)?(account|order|subscription|membership|item)s?|place-?order|confirm-?order|log-?out|sign-?out|delete|remove|cancel|unsubscribe|subscribe|check-?out|buy|buy-?now|purchase|pay|payment|donate|deactivate|add-?to-?cart)$/i;
+const spokenRisk = (name, url) => /^\W*(log ?out|sign ?out|delete|remove|cancel|unsubscribe|buy now|check ?out|pay|donate|deactivate|place|close (my |your )?account)\b/i.test(name) || (name.length < 30 && RISKY_LINK.test(name) && !/^(?!.*\b(add|remove|check|buy)\b).*\b(cart|basket)\b/i.test(name)) || url.pathname.split('/').some(p => DOES.test(p.replace(/_/g, '-'))) || [...url.searchParams].some(([k, v]) => /^(action|do|cmd|op|task)$/i.test(k) && RISKY_LINK.test(v.replace(/[_-]+/g, ' ')));
 const LAUNCHABLE = /^(tel:\+?\d{3,15}|sms:\+?\d{0,15}(\?body=[^#]*)?|mailto:[^#]*|intent:\/\/www\.google\.com\/maps\/dir\/\?[^#;]*#Intent;scheme=https;package=com\.google\.android\.apps\.maps;end|https:\/\/calendar\.google\.com\/calendar\/render\?[^#]*)$/;
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
@@ -59,6 +59,7 @@ async function settle(tab, known){   // waits for the page to finish loading; kn
     await wait(300);
     const t = await browser.tabs.get(tab).catch(() => null);
     if(!t) return 'closed';
+    if(PDF(t) && t.url !== 'about:blank' && Date.now() > end - LOAD_MS + 5000) return 'ready';   // big, or waiting for its password: the file can be read without the viewer
     if(t.status === 'complete' && t.url !== 'about:blank'){ await wait(700); return 'ready'; }
   }
   return 'slow';
@@ -93,9 +94,24 @@ async function inside(tab, func, args){
 const PDF = t => (t.favIconUrl || '').endsWith('/pdf.svg') || /\.pdf($|[?#])/i.test(t.url || ''), FAILED = t => /\/icons\/(info|warning)\.svg$/.test(t.favIconUrl || '');
 async function whyShut(){
   const { tab } = await getWork(), t = tab && await browser.tabs.get(tab).catch(() => null) || {};
-  if(PDF(t)) return "That one's a PDF, Sir, and Firefox doesn't let me read those. It's open in its own tab for you.";
+  if(PDF(t)) return typeof readPdf === 'function' ? "That one's a PDF, Sir. I can read it to you, but I can't scroll or press anything in it." : "That one's a PDF, Sir, and Firefox doesn't let me read those. It's open in its own tab for you.";
   if(FAILED(t)) return "That page didn't load, Sir. Check the connection or the VPN, then ask me again.";
   return "Firefox won't let me look inside that page, Sir. It may not have loaded, or it opened in its own app instead. Have a look at its tab.";
+}
+// The PDF he is on, read on this device (pdfread.js). guess: not sure it is one, so have a look at the file.
+async function pdfHere(m, guess = false){
+  if(typeof readPdf !== 'function' || !['read', 'open', 'follow', 'search'].includes(m.command)) return null;
+  const here = await place(true, m.quiet);
+  if(!here.ok) return null;
+  const t = await browser.tabs.get(here.work.tab).catch(() => null);
+  if(!t || !(PDF(t) || guess) || FAILED(t) || (t.status !== 'complete' && !PDF(t))) return null;
+  const page = await readPdf(t.url.split('#')[0], m.question, TEXT_LIMIT);
+  if(!page) return null;
+  // You may have moved on while it was being read.
+  const now = await browser.tabs.get(here.work.tab).catch(() => null);
+  if(!now || now.url.split('#')[0] !== t.url.split('#')[0]) return { error: 'The page changed while I was reading it. Try again.' };
+  await setWork({ links: [], names: [], from: here.origin });
+  return { ...page, ...(page.text && { title: hideCards(page.title), text: hideCards(page.text), cut: false, links: [], form: { fields: [] } }), site: here.site.name, host: new URL(here.origin).host, shown: !!m.front };
 }
 async function boxes(tab){   // the form's boxes, with any card number in their names hidden
   const result = await inside(tab, listForm, [60]);
@@ -252,7 +268,7 @@ const DO = {
         front = true;
       }
     }
-    if(!(url.protocol === 'https:' && !url.port) || url.username || scopeOf(url.hostname) !== scope(site) || !await approved(url.origin)) return { error: "I can't search that site, Sir." };
+    if(!(url.protocol === 'https:' && !url.port) || url.username || scopeOf(url.hostname) !== scope(site) || url.pathname.split('/').some(p => DOES.test(p.replace(/_/g, '-'))) || !await approved(url.origin)) return { error: "I can't search that site, Sir." };
     await go(url.href, site, m, sender);
     return { ...(await read({ words })), results: true, sorted: known, shown: m.front };
   },
@@ -271,7 +287,8 @@ const DO = {
     const here = await place(true);
     if(!here.ok) return here;
     if(m.front) await browser.tabs.update(here.work.tab, { active: true });
-    const done = await inside(here.work.tab, pressOne, [m.button]) || { missing: true, choices: [] };
+    const done = await inside(here.work.tab, pressOne, [m.button, here.origin]) || { missing: true, choices: [] };
+    if(done.moved) return { error: 'The page changed just then, Sir, so I pressed nothing.' };
     if(done.pressed) await wait(900);   // give the page a moment to react
     if(done.cart) for(let i = 0; i < 6 && !done.added; i++){   // did it say so?
       done.added = await inside(here.work.tab, () => /\badded to (your |my )?(shopping )?(cart|basket|bag|trolley)\b|\bitem added\b/i.test(document.body ? document.body.innerText : '')).catch(() => false);
@@ -387,16 +404,19 @@ async function run(m, sender){
   if(!m.quiet && ['read', 'press', 'move', 'form'].includes(m.command) && !m.keep) await lookedAt(sender);
   try{ return await DO[m.command](m, sender); }
   catch(e){ if(!e.shut) throw e; }
+  const pdf = await pdfHere(m);
+  if(pdf) return pdf;
   if(m.quiet) return { error: 'Not ready yet.' };
   if(m.command === 'press') return { error: await whyShut() };   // never pressed twice
   // A page can be shut only for a moment: while it moves to another address, or on a slow phone before the site has answered at all.
   // Keep looking for a while, each time checking again that you trust where it is now.
   const first = ['open', 'follow'].includes(m.command), end = Date.now() + 12000;
-  let again = false;
+  let again = false, looked = false;
   for(;;){
     await wait(1000);
     try{ return first ? { ...(await read()), shown: m.front } : await DO[m.command](m, sender); }
     catch(e){ if(!e.shut) throw e; }
+    if(!looked){ looked = true; const pdf = await pdfHere(m, true); if(pdf) return pdf; }   // a PDF whose address doesn't say so
     const { tab } = await getWork(), t = tab && await browser.tabs.get(tab).catch(() => null);
     if(t && PDF(t) || t && FAILED(t) || Date.now() > end) return { error: await whyShut(), shown: !!m.front };
     // The phone may have emptied a page he had open to save memory. Loading it again loses nothing, as it is already blank.
