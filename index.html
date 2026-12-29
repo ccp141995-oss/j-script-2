@@ -96,6 +96,7 @@
     font-family:var(--mono);font-size:9.5px;padding:5px 9px;border:1px solid var(--border);
     border-radius:12px;color:var(--dim);cursor:pointer;background:var(--panel-2);
   }
+  .chip.fresh{font-size:14px;padding:11px 20px;color:#fff;border-color:#c04bd8;background:rgba(192,75,216,.18);}
 
   .pick{display:block;font-size:13px;margin:10px 0 6px;}
   .pick-select{width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:11px 10px;font-family:var(--sans);font-size:14px;outline:none;}
@@ -249,13 +250,12 @@
     </nav>
 
     <section class="set-page" data-page="briefs" data-title="News briefs" hidden>
-      <p class="note">A short summary of the main Bloomberg and CNBC stories, on days the New York market is open. You get a notification; tap it and he reads it out. You can also ask for "my brief". Hearing the same one again is free.</p>
+      <p class="note">A short summary of the main Bloomberg and CNBC stories, on days the New York market is open. It waits on the home screen: tap it, or ask for "my brief". Hearing the same one again is free.</p>
       <div class="toggle-row"><span>MORNING (ready by 7:00 am)</span><div class="switch" id="briefAm"></div></div>
       <div class="toggle-row"><span>AFTER THE CLOSE (4:20 pm New York)</span><div class="switch" id="briefPm"></div></div>
       <p class="note" id="briefMsg" aria-live="polite"></p>
       <button class="action" id="briefPlay" hidden>PLAY THE LATEST</button>
       <button class="action" id="briefNow">MAKE ONE NOW</button>
-      <button class="action" id="briefTest">TEST NOTIFICATION</button>
       <p class="note" id="briefState"></p>
     </section>
 

@@ -136,8 +136,7 @@ const SERVICES = {   // name: [address without a relay, relay address, whose key
   voices: ['https://api.elevenlabs.io/v1/voices', '/voices'],
   status: ['', '/status'],
   briefs: ['', '/briefs'],
-  brief:  ['', '/brief'],
-  nudge:  ['', '/nudge']
+  brief:  ['', '/brief']
 };
 // The relay only accepts requests signed within the last two minutes. A phone's own clock can be hours out
 // (a VPN or a manual setting can do it), so take the time from the website JARVIS is loaded from instead.
@@ -416,7 +415,7 @@ function afterUnlock(){
   if(hasVoice()) listVoices();
   if(canLive()) getPass().catch(()=>{});
   startHands();
-  if(briefWaiting && hasClaude()) openBrief(); else checkBrief();
+  checkBrief();
 }
 lockUi.lockForm.onsubmit = async (e)=>{
   e.preventDefault();
@@ -617,8 +616,9 @@ for(const [name, m] of Object.entries(MODELS)){
 function renderChips(){
   els.chips.replaceChildren();
   if(!RELAY) return;
-  const b = document.createElement('div');
-  b.className = 'chip'; b.textContent = 'My brief';
+  const b = document.createElement('div'), fresh = freshBrief();
+  b.className = fresh ? 'chip fresh' : 'chip';
+  b.textContent = fresh ? `▶ Play ${briefWhen(fresh).kind} brief` : 'My brief';
   b.onclick = ()=>{ els.input.value = 'My brief'; primeAudio(); handleSend(); };
   els.chips.appendChild(b);
 }
@@ -1488,10 +1488,10 @@ function launch(url){
 const FIREFOX = /Firefox\//.test(navigator.userAgent);
 let readyTimer = null;
 function hideReady(){ clearTimeout(readyTimer); document.getElementById('ready').hidden = true; }
-function showReady(link, label, action, go = ()=> launch(link)){
+function showReady(link, label, action){
   document.getElementById('readyWhat').textContent = label;
   document.getElementById('readyHow').textContent = `Tap anywhere: ${action.toLowerCase()}`;
-  document.getElementById('readyGo').onclick = ()=>{ hideReady(); go(); };
+  document.getElementById('readyGo').onclick = ()=>{ hideReady(); launch(link); };
   document.getElementById('ready').hidden = false;
   clearTimeout(readyTimer); readyTimer = setTimeout(hideReady, 60000);
 }
@@ -1716,60 +1716,26 @@ function openSettings(input){
 const BRIEF_ASK = /^(?:(?:hey|ok|okay)[ ,]+)?(?:jarvis[ ,]+)?(?:(?:please|can you|could you|go ahead and)\s+)*(?:(?:read|play|give|tell|get|let'?s hear|hear|what'?s|what is|is)\s+)?(?:me\s+)?(?:(?:my|the|today'?s|this morning'?s|this afternoon'?s)\s+)?(?:latest\s+)?(?:(?:morning|closing|close|afternoon|after[- ]market|market close|daily|news)\s+)*brief(?:ing)?(?:\s+(?:please|now|again|for me|ready|to me|sir|jarvis))*$/i;
 const asksForBrief = text => BRIEF_ASK.test(text.trim().replace(/[.,!?\s]+$/, '').replace(/[’]/g, "'"));
 const BRIEF_ON = 'jarvis_briefs', BRIEF_HEARD = 'jarvis_brief_heard', briefTag = b => `${b.id}-${b.made}`;
-let briefs = null, briefWaiting = false, briefBusy = false;   // briefs: the relay's last answer. briefWaiting: you tapped the notification
+let briefs = null, briefBusy = false;   // briefs: the relay's last answer
 async function askBriefs(name, body){
-  const makes = name === 'brief' || name === 'nudge';
-  const res = await inTime(call(name, body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : makes ? {} : { method: 'GET' }), name === 'brief' ? 90000 : 25000);
+  const res = await inTime(call(name, body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : name === 'brief' ? {} : { method: 'GET' }), name === 'brief' ? 90000 : 25000);
   if(res.status === 404) throw new Error('The relay needs its update before it can make briefs');
   if(!res.ok) throw await failure(res, 'Relay');
   const b = await res.json();
   if('am' in b) try{ if(b.am || b.pm) localStorage.setItem(BRIEF_ON, '1'); else localStorage.removeItem(BRIEF_ON); }catch(e){}
   return b;
 }
-// The brief is offered on his own screen as well, in case the phone never showed the notification.
-function offerBrief(){
-  if(state.locked || notices.some(n => n.kind === 'brief')) return;
-  notice('Your brief is ready', 'Play', ()=>{ primeAudio(); playBrief(); }, 180000);
-  Object.assign(notices[notices.length - 1], { kind: 'brief', page: false });
-}
-async function checkBrief(){
-  if(!RELAY || !hasClaude() || localStorage.getItem(BRIEF_ON) !== '1') return;
+// A brief you haven't heard yet waits on the home screen, on the button under the question box.
+const freshBrief = ()=> !state.locked && briefs && briefs.brief && Date.now() - briefs.brief.made < 12 * 3600000 && localStorage.getItem(BRIEF_HEARD) !== briefTag(briefs.brief) ? briefs.brief : null;
+let briefChecked = 0;
+async function checkBrief(){   // asks the relay, which costs nothing
+  if(!RELAY || state.locked || !hasClaude() || localStorage.getItem(BRIEF_ON) !== '1') return;
+  briefChecked = Date.now();
   const locker = vaultKey, b = await askBriefs('briefs').catch(()=> null);
-  if(!b || vaultKey !== locker) return;
-  briefs = b;
-  if(b.brief && Date.now() - b.brief.made < 12 * 3600000 && localStorage.getItem(BRIEF_HEARD) !== briefTag(b.brief)) offerBrief();
+  if(b && vaultKey === locker){ briefs = b; drawBriefs(); }
 }
-let nudged = null;   // called when a notification reaches this browser
-function onNudge(shown){ if(nudged) nudged(shown); else offerBrief(); }
-const nudgeProblem = answer => answer === null ? 'The relay has no address for this browser. Switch a brief off and on again, and allow notifications.'
-  : answer === 0 ? 'The relay could not reach the notification service. Try again in a minute.'
-  : answer === 404 || answer === 410 ? 'The notification service says this address has expired. Switch a brief off and on again.'
-  : answer < 200 || answer > 299 ? `The notification service refused it (error ${answer}).` : '';
-async function testNudge(){   // follows one notification all the way, to find where it gets lost
-  if(briefBusy || state.locked) return;
-  briefBusy = true;
-  const locker = vaultKey, button = document.getElementById('briefTest');
-  button.disabled = true; briefMsg('Sending a test…');
-  let settle; const arrived = new Promise(resolve => { settle = resolve; });
-  nudged = settle;
-  try{
-    if(!briefs) briefs = await askBriefs('briefs');
-    const push = await phoneAddress(briefs.key);
-    briefs = await askBriefs('briefs', { am: briefs.am, pm: briefs.pm, push });   // in case the address had changed
-    const { answer } = await askBriefs('nudge'), problem = nudgeProblem(answer);
-    if(vaultKey !== locker) return;
-    drawBriefs();
-    if(problem){ briefMsg(problem); log(`Test notification: ${problem}`, 'warn'); return; }
-    briefMsg('Sent. Waiting for it to arrive…');
-    const shown = await Promise.race([arrived, new Promise(resolve => setTimeout(resolve, 20000, null))]);
-    if(vaultKey !== locker) return;
-    const result = shown === null ? "The notification service took it, but it hasn't reached this browser. Something on the phone is holding it back: usually battery saving for the browser, or the VPN."
-      : shown ? "It arrived, and JARVIS put it up. If you can't see it, Android is hiding it: open the phone's Settings, Apps, your browser (or JARVIS, if installed), Notifications, and allow them."
-      : 'It arrived, but this browser would not show it. Allow notifications for JARVIS in its site settings.';
-    briefMsg(result); log(`Test notification: ${result}`);
-  }catch(e){ if(vaultKey === locker) briefMsg(e.message); }
-  finally{ nudged = null; briefBusy = false; button.disabled = false; }
-}
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && Date.now() - briefChecked > 60000) checkBrief(); });
+setInterval(()=>{ if(!document.hidden && Date.now() - briefChecked > 5 * 60000) checkBrief(); }, 30000);
 function briefWhen(b){   // "this morning's", or how old it is
   const day = d => d.toDateString(), made = new Date(b.made), kind = b.id.endsWith('-am') ? 'morning' : b.id.endsWith('-pm') ? 'closing' : 'news';
   const days = Math.round((new Date(day(new Date())) - new Date(day(made))) / 86400000);
@@ -1782,8 +1748,8 @@ function speakBrief(b){
   if(notes.length && !chatLog.some(m => m.content === behind)) remember('user', behind);
   sayAfter('your brief', (w.days ? `This is the latest I have, Sir, from ${w.day}. ` : '') + b.text);
   Object.assign(searches[searches.length - 1], { brief: briefTag(b) });
-  notices = notices.filter(n => n.kind !== 'brief'); renderTop();
   try{ localStorage.setItem(BRIEF_HEARD, briefTag(b)); }catch(e){}
+  renderChips();
 }
 async function playBrief(){
   if(briefBusy || state.locked) return;
@@ -1800,23 +1766,13 @@ async function playBrief(){
   }catch(e){ if(vaultKey === locker){ log(`Brief: ${e.message}`, 'warn'); setCaption(`Couldn't get your brief: ${e.message}.`, false); } }
   finally{ briefBusy = false; }
 }
-function openBrief(){   // you tapped the notification
-  if(state.locked){ briefWaiting = true; return; }
-  briefWaiting = false; closeDrawer(); primeAudio(); notices = notices.filter(n => n.kind !== 'brief'); renderTop();
-  if(!state.autoSpeak){ playBrief(); return; }
-  setTimeout(()=>{   // a browser may keep sound off until the page has been touched once
-    if(state.locked) return;
-    if(audioCtx && audioCtx.state === 'running') playBrief();
-    else showReady('', 'Your brief is ready', 'hear it', ()=>{ primeAudio(); playBrief(); });
-  }, 350);
-}
 const briefMsg = text => { document.getElementById('briefMsg').textContent = text; };
 function drawBriefs(){
   const b = state.locked ? null : briefs;
+  renderChips();
   document.getElementById('briefAm').classList.toggle('on', !!(b && b.am));
   document.getElementById('briefPm').classList.toggle('on', !!(b && b.pm));
   const lines = [];
-  if(b && (b.am || b.pm) && !b.phone) lines.push('This phone will not be notified. Switch a brief off and on again to allow it.');
   if(b && b.brief){
     const w = briefWhen(b.brief), f = b.brief.found || {};
     lines.push(`Latest: ${w.day}, ${w.at}. Made from ${f.Bloomberg || 0} Bloomberg and ${f.CNBC || 0} CNBC headlines${f.cost ? `, for ${(f.cost * 100).toFixed(2)} cents before the voice` : ''}.`);
@@ -1835,36 +1791,21 @@ async function openBriefs(){
   try{ const b = await askBriefs('briefs'); if(vaultKey === locker){ briefs = b; drawBriefs(); } }
   catch(e){ if(vaultKey === locker) briefMsg(e.message); }
 }
-async function phoneAddress(key){   // where notifications for this phone go; asks your permission the first time
-  if(!('serviceWorker' in navigator && 'PushManager' in window && window.Notification)) throw new Error('this browser has no notifications');
-  if(await Notification.requestPermission() !== 'granted') throw new Error("notifications are blocked. Allow them for JARVIS in the browser's site settings");
-  const worker = await inTime(navigator.serviceWorker.ready, 10000), want = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
-  let sub = await worker.pushManager.getSubscription();
-  const had = sub && sub.options && sub.options.applicationServerKey;
-  if(sub && (!had || url64(had) !== key)){ await sub.unsubscribe(); sub = null; }   // left from another relay
-  if(!sub) sub = await worker.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
-  return sub.endpoint;
-}
 async function switchBrief(which){
   if(briefBusy) return;
   if(!briefs){ await openBriefs(); if(!briefs) return; }
   briefBusy = true;
   const locker = vaultKey, want = { am: briefs.am, pm: briefs.pm };
   want[which] = !want[which];
-  let trouble = '';
   try{
-    if(want[which]){ briefMsg('Setting up…'); try{ want.push = await phoneAddress(briefs.key); }catch(e){ trouble = `Switched on, but ${e.message}. Until then, ask for "my brief".`; } }
-    if(!want.am && !want.pm) want.push = null;
-    if(vaultKey !== locker) return;
     const b = await askBriefs('briefs', want);
     if(vaultKey !== locker) return;
-    briefs = b; drawBriefs(); briefMsg(trouble || (want[which] ? 'On.' : 'Off.'));
+    briefs = b; drawBriefs(); briefMsg(want[which] ? 'On.' : 'Off.');
   }catch(e){ if(vaultKey === locker) briefMsg(e.message); }
   finally{ briefBusy = false; }
 }
 document.getElementById('briefAm').onclick = ()=> switchBrief('am');
 document.getElementById('briefPm').onclick = ()=> switchBrief('pm');
-document.getElementById('briefTest').onclick = testNudge;
 document.getElementById('briefPlay').onclick = ()=>{ primeAudio(); closeDrawer(); playBrief(); };
 document.getElementById('briefNow').onclick = async e =>{
   if(briefBusy || state.locked) return;
@@ -1874,15 +1815,10 @@ document.getElementById('briefNow').onclick = async e =>{
     const made = await askBriefs('brief');
     if(vaultKey !== locker) return;
     if(briefs) briefs = { ...briefs, brief: made.brief };
-    drawBriefs(); 
-    const problem = nudgeProblem(made.answer);
-    briefMsg(problem ? `Ready. ${problem}` : 'Ready. You should get the notification too. If not, tap Test notification.');
-    offerBrief();
+    drawBriefs(); briefMsg("Ready. It's on the home screen.");
   }catch(err){ if(vaultKey === locker) briefMsg(err.message); }
   finally{ briefBusy = false; button.disabled = false; }
 };
-if('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e =>{ if(e.data === 'jarvis-brief') openBrief(); else if(e.data === 'jarvis-brief-shown' || e.data === 'jarvis-brief-hidden') onNudge(e.data.endsWith('shown')); });
-if(new URLSearchParams(location.search).has('brief')){ briefWaiting = true; history.replaceState(null, '', location.pathname); }
 
 // ---------- filling in forms from your profiles ----------
 // Claude is told only the names of your details ("Postal code") and the names of the form's boxes. It answers with
