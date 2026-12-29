@@ -12,7 +12,7 @@
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 7;                                  // shown on the relay's own page, to see that an update arrived
+const VERSION = 8;                                  // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -291,6 +291,55 @@ async function briefRoutes(request, env, path, body, nonce){
   return Response.json({ am: !!on.am, pm: !!on.pm, problem: await getKept(env, 'brief-problem', null), brief: last && { ...last, found: JSON.parse(last.found) } }, { headers: { 'cache-control': 'no-store' } });
 }
 
+// ---------- keeping your notes the same on each device ----------
+// The devices encrypt every section with a key they share and the relay never has, so all this holds is scrambled text.
+// Each write gets the next number. A device sends what it changed, with the number it last saw, and gets back everything newer.
+const NOTE_ROWS = 8000, NOTE_BOOKS = 10, NOTE_BYTES = 60000, PAIR_TIME = 600000;
+const noteTables = env => env.DB.batch([
+  env.DB.prepare('CREATE TABLE IF NOT EXISTS notes(book TEXT, id TEXT, rev INTEGER, data TEXT, PRIMARY KEY(book, id)) WITHOUT ROWID'),
+  env.DB.prepare('CREATE INDEX IF NOT EXISTS notes_new ON notes(book, rev)'),
+  env.DB.prepare('CREATE TABLE IF NOT EXISTS pairs(slot TEXT PRIMARY KEY, until INTEGER, box TEXT) WITHOUT ROWID')
+]);
+async function noteRoutes(request, env, path, body, nonce){
+  if(!['/sync', '/pair'].includes(path) || request.method !== 'POST') return null;
+  let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){ refuse(400, 'That was not a valid request.'); }
+  const bad = () => refuse(400, 'That was not a valid request.'), plain = (v, max) => typeof v === 'string' && v.length <= max && /^[\w.-]+$/.test(v);
+  if(!q || typeof q !== 'object') bad();
+  await setAside(env, nonce, 0);
+  const run = async work => { try{ return await work(); }catch(e){ if(!/no such table/i.test(e.message)) throw e; await noteTables(env); return work(); } };
+  if(path === '/pair'){   // a code typed on the second device picks up the shared key, itself locked with the rest of the code
+    if(!plain(q.slot, 8)) bad();
+    const now = Date.now();
+    if(q.box !== undefined){
+      if(!plain(q.box, 1000)) bad();
+      await run(() => env.DB.batch([env.DB.prepare('DELETE FROM pairs WHERE until < ?1').bind(now), env.DB.prepare('INSERT INTO pairs(slot, until, box) VALUES(?1, ?2, ?3) ON CONFLICT(slot) DO UPDATE SET until = ?2, box = ?3').bind(q.slot, now + PAIR_TIME, q.box)]));
+      return Response.json({ ok: true });
+    }
+    const row = await run(() => env.DB.prepare('SELECT box FROM pairs WHERE slot = ?1 AND until > ?2').bind(q.slot, now).first());
+    if(!row) refuse(404, 'That code is wrong or has run out.');
+    return Response.json({ box: row.box }, { headers: { 'cache-control': 'no-store' } });
+  }
+  if(!plain(q.book, 40) || q.book.length < 16) bad();
+  if(q.forget === true){ await run(() => env.DB.prepare('DELETE FROM notes WHERE book = ?1').bind(q.book).run()); return Response.json({ ok: true }); }
+  const put = q.put === undefined ? [] : q.put, since = q.since;
+  if(!Number.isInteger(since) || since < 0 || !Array.isArray(put) || put.length > 400) bad();
+  for(const p of put) if(!p || !plain(p.id, 40) || !Number.isInteger(p.base) || p.base < 0 || !plain(p.data, NOTE_BYTES)) bad();
+  if(new Set(put.map(p => p.id)).size !== put.length) bad();
+  if(put.length){
+    const size = await run(() => env.DB.prepare('SELECT (SELECT COUNT(*) FROM notes WHERE book = ?1) AS n, (SELECT COUNT(DISTINCT book) FROM notes WHERE book != ?1) AS books').bind(q.book).first());
+    if(size.n + put.length > NOTE_ROWS || !size.n && size.books >= NOTE_BOOKS) refuse(413, 'There is no more room for notes on the relay.');
+  }
+  // One step in the database: a section is written only if nobody changed it since this device last looked.
+  const done = await run(() => env.DB.batch([
+    env.DB.prepare(`INSERT INTO notes(book, id, rev, data) SELECT ?1, j.value ->> 'id', (SELECT COALESCE(MAX(rev), 0) + 1 FROM notes WHERE book = ?1), j.value ->> 'data' FROM json_each(?2) AS j
+      WHERE COALESCE((SELECT rev FROM notes AS n WHERE n.book = ?1 AND n.id = j.value ->> 'id'), 0) = j.value ->> 'base' ON CONFLICT(book, id) DO UPDATE SET rev = excluded.rev, data = excluded.data`).bind(q.book, JSON.stringify(put)),
+    env.DB.prepare('SELECT id, rev, data FROM notes WHERE book = ?1 AND rev > ?2 ORDER BY rev LIMIT 9000').bind(q.book, since),
+    env.DB.prepare('SELECT COALESCE(MAX(rev), 0) AS rev FROM notes WHERE book = ?1').bind(q.book)
+  ]));
+  const rev = done[2].results[0].rev, wrote = done[0].meta.changes > 0;
+  return Response.json({ rev, rows: done[1].results.map(n => wrote && n.rev === rev ? { id: n.id, rev: n.rev } : n) }, { headers: { 'cache-control': 'no-store' } });   // your own come back without their text
+}
+
 async function relay(request, env, ctx, path){
   if(!env.DB) refuse(503, 'The relay has no database yet. Add a D1 database named DB in Cloudflare.');
   if(Number(request.headers.get('content-length')) > 8e6) refuse(413, 'That is too large.');
@@ -305,6 +354,8 @@ async function relay(request, env, ctx, path){
   }
   const brief = await briefRoutes(request, env, path, body, nonce);
   if(brief) return brief;
+  const notes = await noteRoutes(request, env, path, body, nonce);
+  if(notes) return notes;
   const [, name, arg] = path.split('/'), route = ROUTES[`${request.method} /${name}`];
   if(!route || path.split('/').length > (name === 'speak' ? 3 : 2)) refuse(404, 'The relay does not do that.');
   if(!(name === 'claude' ? env.ANTHROPIC_KEY : env.ELEVEN_KEY)) refuse(503, `The relay is missing ${name === 'claude' ? 'ANTHROPIC_KEY' : 'ELEVEN_KEY'}. Add it in Cloudflare.`);

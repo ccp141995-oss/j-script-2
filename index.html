@@ -290,7 +290,11 @@
       <input type="file" id="privatePick" accept=".pdf,application/pdf" hidden>
       <p class="note" id="filesMsg" aria-live="polite"></p>
       <div id="fileList"></div>
-      <p class="note">Files are encrypted and stay on this device, so add them on each one. A private PDF is searched and shown here, and nothing in it is ever sent anywhere. That can't be switched off; to change it, delete the file and add it the other way. To carry changed notes to your other device, save a copy here and add it there; it brings in what is new. Files are not part of the memory backup.</p>
+      <label class="pick" for="joinCode">Code from your other device</label>
+      <input id="joinCode" type="text" maxlength="24" autocomplete="off" autocapitalize="characters" spellcheck="false">
+      <button class="action" id="joinGo">SYNC WITH A CODE</button>
+      <p class="note">Notes can sync through your relay: tap Sync on one device, then type its code here on the other. Only notes sync, scrambled so the relay can't read them.</p>
+      <p class="note">PDFs are encrypted and stay on this device, so add them on each one. A private PDF is searched and shown here, and nothing in it is ever sent anywhere. That can't be switched off; to change it, delete the file and add it the other way. Files are not part of the memory backup.</p>
     </section>
 
     <section class="set-page" data-page="music" data-title="Music" hidden>
@@ -465,7 +469,7 @@
       <h3>COSTS</h3>
       <div id="costSum"></div>
       <div class="log" id="costLog"></div>
-      <p class="note">Worked out from list prices in US dollars, before tax. Characters or credits included in a plan are not subtracted.</p>
+      <p class="note">The last two days are kept, encrypted on this device. Each device keeps its own. Worked out from list prices in US dollars, before tax. Characters or credits included in a plan are not subtracted.</p>
       <h3>WHAT JARVIS HEARD</h3>
       <div class="log" id="heardLog"></div>
       <h3>LOG</h3>

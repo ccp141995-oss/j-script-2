@@ -145,7 +145,9 @@ const SERVICES = {   // name: [address without a relay, relay address, whose key
   voices: ['https://api.elevenlabs.io/v1/voices', '/voices'],
   status: ['', '/status'],
   briefs: ['', '/briefs'],
-  brief:  ['', '/brief']
+  brief:  ['', '/brief'],
+  sync:   ['', '/sync'],
+  pair:   ['', '/pair']
 };
 // The relay only accepts requests signed within the last two minutes. A phone's own clock can be hours out
 // (a VPN or a manual setting can do it), so take the time from the website JARVIS is loaded from instead.
@@ -234,6 +236,7 @@ async function setPasscode(passcode){
   const before = [vaultKey, vaultSalt];
   vaultKey = key; vaultSalt = salt;
   try{ await saveVault(); }catch(e){ [vaultKey, vaultSalt] = before; throw e; }
+  costSaved = ''; if(!state.locked) saveCosts();   // under the new passcode
 }
 async function openVault(passcode){
   const { key, salt, contents } = await unsealed(JSON.parse(localStorage.getItem(VAULT)), passcode);
@@ -425,9 +428,10 @@ function showLock(mode, askFinger){
 }
 function lockNow(askFinger){
   if(!vaultKey) return;
+  saveCosts();   // takes what it needs before the key goes
   if(musicHold){ const d = musicHold; letMusicBe(); askMusic('PUT', resumeAt(d)).catch(()=>{}); }
   keys.anthropic = keys.eleven = keys.baseInstructions = ''; keys.relay = null; phoneKey = null; memories = []; discussions = []; traits = []; profiles = []; editing = null; drawProfiles(); contacts = []; editContact = null; drawContacts(); routines = []; lastRun = null; drawRoutines(); forgetFiles(); spotify = null; musicPass = null; clearInterval(musicTimer); drawMusic(); hideReady(); notices = []; heard = []; renderHeard();
-  vaultKey = vaultSalt = null; state.locked = true; costs = []; renderCosts();
+  vaultKey = vaultSalt = null; state.locked = true; costs = []; costSaved = ''; renderCosts();
   endSession(); keepAwake(); liveToken = null;
   if(addon) askAddon('close', {}, 3000).catch(()=>{});   // don't leave a signed-in page open behind a locked JARVIS
   clearTimeout(movedTimer); formAsked = { seen: new Set(), said: '' }; pageUp = false;
@@ -454,6 +458,8 @@ function afterUnlock(){
   checkBrief();
   finishMusicSignIn();
   sweepFiles();
+  syncAll();
+  loadCosts();
 }
 lockUi.lockForm.onsubmit = async (e)=>{
   e.preventDefault();
@@ -527,7 +533,7 @@ lockUi.lockForgot.onclick = ()=>{
     return;
   }
   if(fingerAsk) fingerAsk.abort();
-  localStorage.removeItem(VAULT); localStorage.removeItem(FINGER); localStorage.removeItem(SPEND); spendDays = {}; indexedDB.deleteDatabase('jarvis_files'); endSession(); phoneKey = null; sessionStore(s => s.delete('phone')).catch(()=>{});
+  localStorage.removeItem(VAULT); localStorage.removeItem(FINGER); localStorage.removeItem(SPEND); localStorage.removeItem(COSTS); spendDays = {}; indexedDB.deleteDatabase('jarvis_files'); endSession(); phoneKey = null; sessionStore(s => s.delete('phone')).catch(()=>{});
   if(window.caches){ caches.delete(ACK_CACHE); caches.delete(STOCK_CACHE); }
   showLock('create');
 };
@@ -820,7 +826,26 @@ const SEARCH_PRICE = 0.01;                                    // per web search
 const VOICE_PRICE = { eleven_multilingual_v2: 0.08, eleven_v4: 0.08, eleven_v4_turbo: 0.04, eleven_flash_v2_5: 0.04 };   // per 1,000 characters
 const LISTEN_PRICE = 0.20 / 3600, LIVE_PRICE = 0.22 / 3600;   // per second of audio
 const SPEND = 'jarvis_spend', SPEND_DAYS = 31;
-let costs = [];   // this session's calls, newest first: in memory only, wiped on lock
+let costs = [];   // the calls of the last two days, newest first. Labels can name what you asked about, so they are kept encrypted
+const COSTS = 'jarvis_costs', COST_HOURS = 48, COST_LIMIT = 500;
+let costTimer = 0, costSaved = '';
+const recentCosts = ()=> costs.filter(c => Date.now() - c.at < COST_HOURS * 3600000).slice(0, COST_LIMIT);
+const sayCost = x => typeof x === 'function' ? x() : x;
+async function saveCosts(){
+  clearTimeout(costTimer); if(state.locked || !vaultKey) return;
+  const kept = recentCosts().map(c => ({ at: c.at, label: sayCost(c.label), detail: sayCost(c.detail), approx: !!c.approx, total: c.total, kinds: c.kinds })), key = vaultKey, salt = vaultSalt, now = JSON.stringify(kept);
+  if(now === costSaved) return;
+  try{ const box = await sealed(kept, key, salt); if(key === vaultKey || state.locked){ localStorage.setItem(COSTS, box); costSaved = now; } }catch(e){}
+}
+async function loadCosts(){
+  const key = vaultKey; try{
+    const v = JSON.parse(localStorage.getItem(COSTS)); if(!v) return;
+    const old = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv) }, key, unb64(v.data))));
+    if(key !== vaultKey || state.locked || !Array.isArray(old)) return;
+    const have = new Set(costs.map(c => `${c.at}${sayCost(c.label)}`));
+    costs = [...costs, ...old.filter(c => c && c.at > 0 && Number.isFinite(c.total) && !have.has(`${c.at}${c.label}`))].sort((a, b)=> b.at - a.at); costs = recentCosts(); renderCosts();
+  }catch(e){ if(key === vaultKey) localStorage.removeItem(COSTS); }   // from before a passcode change, or damaged
+}
 let spendDays = {};   // totals per day, amounts only: { '2026-12-22': { claude, search, voice, listen, asked } }
 try{ spendDays = JSON.parse(localStorage.getItem(SPEND)) || {}; }catch(e){}
 
@@ -838,8 +863,8 @@ function addToday(kind, amount){
 function spend(kinds, label, detail, approx){
   let total = 0;
   for(const [kind, amount] of Object.entries(kinds)) if(amount){ addToday(kind, amount); total += amount; }
-  const entry = { time: new Date().toTimeString().slice(0,8), label, detail, approx, total };
-  if(!state.locked){ costs.unshift(entry); costs.length = Math.min(costs.length, 100); }
+  const entry = { at: Date.now(), label, detail, approx, total, kinds };
+  if(!state.locked){ costs.unshift(entry); costs = recentCosts(); }
   renderCosts();
   return entry;
 }
@@ -854,6 +879,7 @@ function spendClaude(id, u, label, approx){
 function renderCosts(){
   const box = document.getElementById('costLog'), sum = document.getElementById('costSum');
   if(state.locked){ box.replaceChildren(); sum.replaceChildren(); return; }
+  clearTimeout(costTimer); costTimer = setTimeout(saveCosts, 400);
   const line = (name, days)=>{
     const t = { claude: 0, search: 0, voice: 0, listen: 0, asked: 0 };
     days.forEach(d => Object.keys(t).forEach(k => { t[k] += d[k] || 0; }));
@@ -865,15 +891,15 @@ function renderCosts(){
     row.append(big, small);
     return row;
   };
-  sum.replaceChildren(line('Today', [spendDays[dayName(new Date())] || {}]), line(`Last ${SPEND_DAYS} days`, Object.values(spendDays)));
-  const say = x => typeof x === 'function' ? x() : x;
+  sum.replaceChildren(line('Last 3 hours', costs.filter(c => Date.now() - c.at < 3 * 3600000).map(c => c.kinds || {})), line('Today', [spendDays[dayName(new Date())] || {}]), line(`Last ${SPEND_DAYS} days`, Object.values(spendDays)));
+  const say = sayCost, clock = at => { const d = new Date(at), day = dayName(d); return `${day === dayName(new Date()) ? '' : `${d.toLocaleDateString('en-US', { weekday: 'short' })} `}${d.toTimeString().slice(0, 8)}`; };
   box.replaceChildren(...costs.map(c=>{
     const row = document.createElement('div'), small = document.createElement('small');
-    small.textContent = `${c.time}  ${say(c.detail)}`;
+    small.textContent = `${clock(c.at)}  ${say(c.detail)}`;
     row.append(`${c.approx ? 'about ' : ''}${usd(c.total)}  ${say(c.label)}`, small);
     return row;
   }));
-  if(!costs.length) box.textContent = 'Nothing yet since you signed in.';
+  if(!costs.length) box.textContent = `Nothing in the last ${COST_HOURS} hours.`;
 }
 
 // Streams one reply from Claude. Returns { text, calls }.
@@ -1267,6 +1293,7 @@ function renderTop(){
     ...searches.filter(t => !t.done).map(t => button(`✕  ${t.page ? 'Reading' : 'Searching'}: ${t.topic}${t.status ? ` · ${t.status}` : ''}`, `Stop searching: ${t.topic}`, ()=>{ endSearch(t); log(`Search stopped: ${t.topic}.`); })),
     ...notices.map(n => button(`${n.action} · ${n.text}`, `${n.action}: ${n.text}`, ()=>{ notices = notices.filter(x => x !== n); renderTop(); n.onTap(); }))
   );
+  if(typeof placeView === 'function') placeView();
 }
 function endSearch(t){
   t.abort.abort();
@@ -1782,7 +1809,7 @@ async function sweepFiles(){   // leftovers of an add that was cut short
   try{ const keep = new Set(files.flatMap(f => [`${f.id}-pdf`, `${f.id}-text`])), lock = vaultKey; if(!(await indexedDB.databases()).some(d => d.name === 'jarvis_files')) return;
     const all = await fileStore(s => s.getAllKeys()); if(lock !== vaultKey || adding) return; for(const k of all) if(!keep.has(k)) await fileStore(s => s.delete(k)); }catch(e){}
 }
-function forgetFiles(){ files = []; fileKey = ''; clearedPictures.clear(); fileTexts = new Map(); if(adding){ adding.stop = true; adding = null; } closeFile(); hidePage(); drawFiles(); }
+function forgetFiles(){ clearTimeout(syncSoon); document.getElementById('joinCode').value = ''; files = []; fileKey = ''; clearedPictures.clear(); fileTexts = new Map(); if(adding){ adding.stop = true; adding = null; } closeFile(); hidePage(); drawFiles(); }
 function closeFile(){ const f = fileOpen; fileOpen = null; if(f) f.then(x => x.task.destroy()).catch(()=>{}); }
 async function openPdfBytes(data){
   const lib = await import('./pdfjs/pdf.min.mjs'); lib.GlobalWorkerOptions.workerSrc = './pdfjs/pdf.worker.min.mjs';
@@ -1857,15 +1884,170 @@ function writeNotes(list){
   }
   return out;
 }
-const sectionsAsPages = list => ({ labels: null, notes: list, pages: list.map(d => ({ text: `${[d.topic, d.module].filter(Boolean).join(': ')}\n${d.title}\n${d.body}`, bag: null, flat: '' })) });
+const sectionsAsPages = (list, more = {}) => ({ labels: null, notes: list, gone: more.gone || [], seen: more.seen || 0, pages: list.map(d => ({ text: `${[d.topic, d.module].filter(Boolean).join(': ')}\n${d.title}\n${d.body}`, bag: null, flat: '' })) });
+// ----- the same notes on each device
+// In notes that sync, a section also has: u, its name everywhere; p, its place; r, the number the relay last gave it; q, changed here since.
+const SYNC_EVERY = 30000, SYNC_ROOM = 1.5e6;
+let syncing = null, syncSoon = 0;
+const sameSection = (a, b)=> ['topic', 'module', 'title', 'body'].every(k => (a[k] || '') === (b[k] || ''));
+const newU = ()=> url64(crypto.getRandomValues(new Uint8Array(12)));
+const canSync = f => !!(RELAY && f.notes && f.sync && keys.relay);
+function placeSections(list){   // gives new sections a place between their neighbours; if there is no room left, spreads everything out again
+  for(let i = 0; i < list.length; i++) if(list[i].p === undefined || i && list[i].p <= list[i - 1].p){
+    const low = i ? list[i - 1].p : 0, next = list.slice(i + 1).find(d => d.p !== undefined && d.p > low), p = next ? (low + next.p) / 2 : low + 1024;
+    if(!(p > low) || next && !(p < next.p)) return list.map((d, k)=> ({ ...d, p: (k + 1) * 1024, q: true }));
+    list[i] = { ...list[i], p, q: true };
+  }
+  return list;
+}
+function markChanges(list, was){   // what differs from what was here before, whoever changed it
+  const old = new Map(was.notes.map(d => [d.u, d])), dead = new Map(was.gone.map(g => [g.u, g])), used = new Set();
+  let next = list.map(d =>{
+    const o = d.u && !used.has(d.u) && old.get(d.u), g = d.u && !used.has(d.u) && dead.get(d.u), { r, q, ...rest } = d;
+    if(o){ used.add(d.u); return { ...rest, p: o.p, r: o.r || 0, q: !!o.q || !sameSection(o, d) }; }
+    if(g){ used.add(d.u); return { ...rest, p: undefined, r: g.r, q: true }; }
+    return { ...rest, u: newU(), p: undefined, r: 0, q: true };
+  });
+  next = placeSections(next);
+  const gone = [...was.gone.filter(g => !used.has(g.u)), ...was.notes.filter(d => d.u && !used.has(d.u) && d.r).map(d => ({ u: d.u, r: d.r }))];
+  return { notes: next, gone, seen: was.seen };
+}
 async function saveNotes(f, list){
+  let kept = { notes: list };
+  if(f.sync) kept = markChanges(list, await textsOf(f));
+  await storeNotes(f, kept);
+  if(f.sync){ clearTimeout(syncSoon); syncSoon = setTimeout(()=> syncAll(), 1500); }
+}
+async function storeNotes(f, kept){
   const lock = vaultKey;
-  const words = await hideBytes(new TextEncoder().encode(JSON.stringify({ notes: list })));
+  const words = await hideBytes(new TextEncoder().encode(JSON.stringify(kept)));
   if(lock !== vaultKey) throw new Error('locked');
+  fileTexts.set(f.id, sectionsAsPages(kept.notes, kept));   // before the slow part, so nothing reads the old one meanwhile
   await fileStore(s => s.put(words, `${f.id}-text`));
   if(lock !== vaultKey) throw new Error('locked');
-  fileTexts.set(f.id, sectionsAsPages(list));
-  if(f.pages !== list.length){ f.pages = list.length; await saveVault(); }
+  if(f.pages !== kept.notes.length){ f.pages = kept.notes.length; await saveVault(); }
+}
+const syncKey = f => crypto.subtle.importKey('raw', unb64(f.sync.key), 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function sealSection(f, key, u, d){ const iv = crypto.getRandomValues(new Uint8Array(12)); return `${url64(iv)}.${url64(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${f.sync.book}/${u}`) }, key, new TextEncoder().encode(JSON.stringify(d))))}`; }
+async function openSection(f, key, u, data){
+  const from64 = t => unb64(t.replace(/-/g, '+').replace(/_/g, '/')), [iv, box] = String(data).split('.');
+  const d = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: from64(iv), additionalData: new TextEncoder().encode(`${f.sync.book}/${u}`) }, key, from64(box))));
+  if(d.dead) return { dead: true };
+  return { topic: String(d.topic || '').slice(0, 120), module: String(d.module || '').slice(0, 120), title: String(d.title || 'Untitled').slice(0, 120), body: String(d.body || '').slice(0, SECTION_MAX), p: Number(d.p) || 0, ...(d.on ? { on: String(d.on).slice(0, 10) } : {}) };
+}
+async function askSync(name, body){
+  const res = await inTime(call(name, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), 30000);
+  if(!res.ok) throw Object.assign(new Error(name === 'pair' && res.status === 404 ? 'pair' : `the relay answered ${res.status}`), { status: res.status });
+  return res.json();
+}
+async function syncNotes(f){   // one round. Returns true if there is more to send
+  const lock = vaultKey, x = await textsOf(f), key = await syncKey(f), sent = new Map(), put = []; let room = SYNC_ROOM;
+  for(const d of [...x.notes.filter(d => d.q), ...x.gone.map(g => ({ ...g, dead: true }))]){
+    const data = await sealSection(f, key, d.u, d.dead ? { dead: true } : { topic: d.topic, module: d.module, title: d.title, body: d.body, p: d.p, on: d.on });
+    if(put.length >= 300 || room < data.length) break; room -= data.length;
+    put.push({ id: d.u, base: d.r || 0, data }); sent.set(d.u, d);
+  }
+  const back = await askSync('sync', { book: f.sync.book, since: x.seen, put });
+  if(lock !== vaultKey || !files.includes(f) || !f.sync) return false;
+  if(!back.rev && x.seen){ delete f.sync; await saveVault(); drawFiles(); notice(`${f.name} no longer syncs`, 'OK', ()=>{}, 20000); return false; }   // turned off on another device
+  const came = []; for(const n of back.rows) came.push(n.data === undefined ? n : { ...n, d: await openSection(f, key, n.id, n.data) });
+  if(lock !== vaultKey || !files.includes(f) || !f.sync) return false;
+  const now = fileTexts.get(f.id); let list = [...now.notes], gone = [...now.gone], twice = 0, fresh = 0;   // as it is now: it may have changed while we waited
+  for(const n of came){
+    const i = list.findIndex(d => d.u === n.id), mine = list[i], g = gone.find(q => q.u === n.id);
+    if(!n.d){   // ours arrived
+      const s = sent.get(n.id); if(!s) continue;
+      if(s.dead) gone = gone.filter(q => q !== g); else if(mine) list[i] = { ...mine, r: n.rev, q: !(sameSection(mine, s) && mine.p === s.p) }; else if(!g) gone.push({ u: n.id, r: n.rev }); else g.r = n.rev;
+      continue;
+    }
+    if(g){ if(n.d.dead) gone = gone.filter(q => q !== g); else { gone = gone.filter(q => q !== g); list.push({ ...n.d, u: n.id, r: n.rev }); fresh++; } continue; }   // changed there, deleted here: the change wins
+    if(!mine){ if(!n.d.dead){ list.push({ ...n.d, u: n.id, r: n.rev }); fresh++; } continue; }
+    if(n.d.dead){ if(mine.q) list[i] = { ...mine, r: n.rev }; else { list.splice(i, 1); fresh++; } continue; }   // deleted there, changed here: the change wins
+    if(mine.q && !sameSection(mine, n.d)){   // changed in both places: keep both, side by side
+      twice++; list.push({ ...mine, u: newU(), r: 0, q: true, p: n.d.p + .001, title: `${mine.title.slice(0, 100)} (other version)` });
+    }
+    if(!sameSection(mine, n.d) || mine.p !== n.d.p) fresh++;
+    list[i] = { ...n.d, u: n.id, r: n.rev };
+  }
+  list.sort((a, b)=> a.p - b.p || (a.u < b.u ? -1 : 1));
+  if(came.length || now.seen !== back.rev) await storeNotes(f, { notes: list, gone, seen: Math.max(now.seen, back.rev) });
+  f.synced = Date.now();
+  if(twice) notice(`${twice === 1 ? 'A section was' : `${twice} sections were`} changed on both devices. Both kept`, 'OK', ()=>{}, 60000);
+  if(shownPage && shownPage.id === f.id){
+    const n = list.findIndex(d => d.u === shownPage.u) + 1;
+    if(viewRoom.querySelector('form')) { if(n) shownPage.n = n; }
+    else if(n){ const top = viewRoom.scrollTop, moved = fresh > 0; shownPage.n = n; if(moved){ await showPage(f, n); viewRoom.scrollTop = top; } }
+    else if(list.length) await showPage(f, Math.min(shownPage.n, list.length));
+  }
+  if(fresh) log(`Notes: ${fresh} ${fresh === 1 ? 'change' : 'changes'} from your other device.`, 'ok');
+  return list.some(d => d.q) || gone.length > 0;
+}
+function syncAll(){
+  if(syncing){ return syncing.then(()=> 0); }
+  if(state.locked || !files.some(canSync)) return Promise.resolve();
+  syncing = (async ()=>{
+    for(const f of files.filter(canSync)) try{ for(let k = 0; k < 40 && f.sync && await syncNotes(f); k++); f.syncTrouble = ''; }
+    catch(e){ if(state.locked) return; f.syncTrouble = e.name === 'OperationError' ? 'could not be unlocked' : e.message; log(`Notes sync: ${f.syncTrouble}.`, 'warn'); }
+    syncRows();
+  })().finally(()=>{ syncing = null; });
+  return syncing;
+}
+setInterval(()=>{ if(!document.hidden) syncAll(); }, SYNC_EVERY);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && !state.locked) syncAll(); });
+const syncSays = f => !f.sync ? '' : f.syncTrouble ? 'Waiting to sync' : f.synced ? `Synced ${new Date(f.synced).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Syncing…';
+const syncRows = ()=> document.querySelectorAll('#fileList [data-sync]').forEach(e =>{ const f = files.find(q => q.id === e.dataset.sync); if(f) e.textContent = syncSays(f); });
+// Pairing: a short code, good for ten minutes. Its first four letters find the parcel on the relay; the rest unlocks it, and never goes there.
+const PAIR_LETTERS = '23456789ABCDEFGHJKMNPQRSTVWXYZ', PAIR_ROUNDS = 600000;
+const pairCode = ()=>{ let t = ''; while(t.length < 14){ const n = crypto.getRandomValues(new Uint8Array(1))[0]; if(n < 240) t += PAIR_LETTERS[n % 30]; } return t; };
+const pairKey = async (code)=> crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: new TextEncoder().encode(`jarvis-pair-${code.slice(0, 4)}`), iterations: PAIR_ROUNDS }, await crypto.subtle.importKey('raw', new TextEncoder().encode(code.slice(4)), 'PBKDF2', false, ['deriveKey']), { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+async function shareNotes(f){   // turns sync on if it was off, and gives a code for another device
+  if(!RELAY || !keys.relay){ filesMsg('Sync needs your relay. Connect it under Security first.'); return; }
+  filesMsg('Getting a code…');
+  try{
+    if(!f.sync){
+      const x = await textsOf(f), start = { book: url64(crypto.getRandomValues(new Uint8Array(18))), key: b64(crypto.getRandomValues(new Uint8Array(32))) };
+      const marked = markChanges(x.notes, { notes: [], gone: [], seen: 0 }); await storeNotes(f, marked); f.sync = start; await saveVault();
+    }
+    await syncAll(); if(f.syncTrouble) throw new Error(f.syncTrouble);
+    const code = pairCode(), iv = crypto.getRandomValues(new Uint8Array(12)), box = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await pairKey(code), new TextEncoder().encode(JSON.stringify({ ...f.sync, name: f.name })));
+    await askSync('pair', { slot: code.slice(0, 4), box: `${url64(iv)}.${url64(box)}` });
+    drawFiles(); filesMsg(`On your other device, open My files, tap SYNC WITH A CODE and type ${code.slice(0, 4)}-${code.slice(4, 9)}-${code.slice(9)}. It works for ten minutes.`);
+  }catch(e){ drawFiles(); filesMsg(`That didn't work: ${e.message}. Check the connection and try again.`); }
+}
+async function joinNotes(typed){
+  const code = String(typed).toUpperCase().replace(/[^0-9A-Z]/g, '');
+  if(code.length !== 14){ filesMsg('A code has 14 letters and numbers.'); return; }
+  if(!RELAY || !keys.relay){ filesMsg('Sync needs your relay. Connect it under Security first.'); return; }
+  filesMsg('Checking the code…'); let got;
+  try{
+    const { box } = await askSync('pair', { slot: code.slice(0, 4) }), from64 = t => unb64(t.replace(/-/g, '+').replace(/_/g, '/')), [iv, data] = box.split('.');
+    got = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: from64(iv) }, await pairKey(code), from64(data))));
+  }catch(e){ filesMsg(e.message === 'pair' || e.name === 'OperationError' ? 'That code is wrong or has run out. Get a new one on the other device.' : `That didn't work: ${e.message}.`); return; }
+  if(state.locked) return;
+  if(files.some(f => f.sync && f.sync.book === got.book)){ filesMsg('Those notes already sync on this device.'); return; }
+  const sync = { book: got.book, key: got.key }, old = files.find(f => f.notes && !f.sync && sameName(f.name, got.name));
+  if(!old && files.length >= FILE_LIMIT){ filesMsg(`He can keep ${FILE_LIMIT} files. Delete one first.`); return; }
+  filesMsg('Fetching your notes…');
+  const here = old ? (await textsOf(old)).notes.map(({ u, p, r, q, ...d })=> d) : [], before = files;
+  let f = old, name = got.name; if(!f){ for(let k = 2; files.some(q => sameName(q.name, name)); k++) name = `${got.name} ${k}`; }
+  try{
+    if(!fileKey) fileKey = b64(crypto.getRandomValues(new Uint8Array(32)));
+    const tmp = { id: url64(crypto.getRandomValues(new Uint8Array(9))), name, pages: 0, size: 0, notes: true, sync };
+    files = [...files, tmp]; await storeNotes(tmp, { notes: [], gone: [], seen: 0 });
+    for(let k = 0; k < 40 && await syncNotes(tmp); k++);
+    const list = [...(await textsOf(tmp)).notes]; if(!list.length) throw new Error('the relay has no notes under that code');
+    // Notes of the same name already here join in: matching sections once, different ones side by side.
+    const at = d => plainWords(`${d.module} ${d.title}`), known = new Map(list.map(d => [at(d), d])); let extra = 0;
+    for(const d of here){ const twin = known.get(at(d)); if(twin && twin.body === d.body) continue; extra++; if(twin) list.splice(list.indexOf(twin) + 1, 0, { ...d, title: `${d.title.slice(0, 100)} (other version)` }); else list.splice(placeFor3(list, d.topic, d.module), 0, d); }
+    if(extra) await saveNotes(tmp, list);
+    if(old){ files = files.filter(q => q !== old); fileTexts.delete(old.id); if(shownPage && shownPage.id === old.id) hidePage(); }
+    await saveVault(); if(old) await fileStore(s => s.delete(`${old.id}-text`)).catch(()=>{});
+    drawFiles(); filesMsg(`${name} now syncs here, ${tmp.pages} sections.${extra ? ` ${extra} that were only here, or different here, were added.` : ''}`); syncAll();
+  }catch(e){ if(state.locked) return; files = before; drawFiles(); filesMsg(`That didn't work: ${e.message}.`); }
+}
+async function stopSync(f){
+  try{ await askSync('sync', { book: f.sync.book, forget: true }); delete f.sync; f.syncTrouble = ''; await saveVault(); drawFiles(); filesMsg(`${f.name} no longer syncs. Each device keeps its own copy, and the relay's is deleted.`); }
+  catch(e){ filesMsg(`That didn't work: ${e.message}.`); }
 }
 async function addNotes(file, gone, id){   // returns a message
   if(file.size > NOTES_MB * 1e6) throw new Error('longnotes');
@@ -1896,7 +2078,7 @@ async function textsOf(f){   // the words of every page, unlocked once and kept 
   if(!fileTexts.has(f.id)){
     const lock = vaultKey, d = JSON.parse(new TextDecoder().decode(await showBytes(await fileStore(s => s.get(`${f.id}-text`)))));
     if(lock !== vaultKey) throw new Error('locked');
-    fileTexts.set(f.id, d.notes ? sectionsAsPages(d.notes) : { labels: d.labels, pages: d.text.map(x => ({ text: x, bag: null, flat: '' })) });
+    fileTexts.set(f.id, d.notes ? sectionsAsPages(d.notes, d) : { labels: d.labels, pages: d.text.map(x => ({ text: x, bag: null, flat: '' })) });
   }
   return fileTexts.get(f.id);
 }
@@ -1947,15 +2129,20 @@ async function drawLeaf(f, n, edge){   // a picture of one page
   await page.render({ canvas: c, canvasContext: c.getContext('2d', { alpha: false }), viewport: view, background: '#fff' }).promise;
   page.cleanup(); return c;
 }
-const viewBox = document.getElementById('pageView'), viewRoom = document.getElementById('pageRoom');
-function placeView(){ if(!viewBox.hidden) viewBox.style.bottom = `${Math.max(90, innerHeight - els.input.parentElement.getBoundingClientRect().top + 12)}px`; }
+var viewBox = document.getElementById('pageView'); const viewRoom = document.getElementById('pageRoom');
+function placeView(){   // below any messages at the top, above the mic
+  if(!viewBox || viewBox.hidden) return;
+  const top = els.searches ? els.searches : document.getElementById('searches'), low = top.childElementCount ? top.getBoundingClientRect().bottom + 8 : 0;
+  viewBox.style.top = low > 64 ? `${Math.min(low, innerHeight * .3)}px` : '';
+  viewBox.style.bottom = `${Math.max(90, innerHeight - els.input.parentElement.getBoundingClientRect().top + 12)}px`;
+}
 addEventListener('resize', placeView);
 async function showPage(f, n){
   const no = ++viewNo, x = await textsOf(f), c = x.notes ? drawSection(x.notes[n - 1]) : await drawLeaf(f, n, 2200);
   if(no !== viewNo || state.locked || !files.includes(f)) return;
   if(!x.notes){ c.setAttribute('role', 'img'); c.setAttribute('aria-label', x.pages[n - 1].text.slice(0, 1500) || 'A page with no text'); }
   viewRoom.replaceChildren(c); viewRoom.scrollTop = 0; viewBox.classList.toggle('text', !!x.notes);
-  shownPage = { id: f.id, name: f.name, n, label: pageLabel(x, n), local: !!f.local, title: x.notes ? x.notes[n - 1].title : '' };
+  shownPage = { id: f.id, name: f.name, n, label: pageLabel(x, n), u: x.notes ? x.notes[n - 1].u : undefined, local: !!f.local, title: x.notes ? x.notes[n - 1].title : '' };
   document.getElementById('pageName').textContent = x.notes ? `${f.name}: ${shownPage.title}` : `${f.name}, page ${shownPage.label}`;
   document.getElementById('pageEdit').hidden = !x.notes;
   document.getElementById('pagePrev').disabled = n <= 1; document.getElementById('pageNext').disabled = n >= f.pages;
@@ -1986,29 +2173,32 @@ function drawSection(d){   // plain text into headings, lists, tables and formul
 const today10 = ()=> new Date().toLocaleDateString('en-CA');
 async function changeSection(f, n, d){   // d null: delete it. Gives an Undo that puts back only this one
   const list = [...(await textsOf(f)).notes], was = list[n - 1]; if(!was) return;
-  if(d) list[n - 1] = d = { ...d, on: today10() }; else list.splice(n - 1, 1);
+  if(d) list[n - 1] = d = { ...d, ...(was.u ? { u: was.u } : {}), on: today10() }; else list.splice(n - 1, 1);
   if(!list.length) throw new Error('last');
   await saveNotes(f, list);
   notice(d ? 'Notes changed' : 'Section deleted', 'Undo', async ()=>{
-    try{ const now = [...(await textsOf(f)).notes], i = d ? now.findIndex(q => q === d || q.title === d.title && q.module === d.module && q.body === d.body) : -1; if(i >= 0) now[i] = was; else now.splice(Math.min(n - 1, now.length), 0, was); await saveNotes(f, now); if(shownPage && shownPage.id === f.id) await showPage(f, Math.min(shownPage.n, now.length)); }catch(e){ cantOpen(e); }
+    try{ const now = [...(await textsOf(f)).notes], i = d ? now.findIndex(q => q === d || d.u && q.u === d.u && sameSection(q, d) || !d.u && q.title === d.title && q.module === d.module && q.body === d.body) : -1; if(i >= 0) now[i] = was; else now.splice(Math.min(n - 1, now.length), 0, was); await saveNotes(f, now); if(shownPage && shownPage.id === f.id) await showPage(f, Math.min(shownPage.n, now.length)); }catch(e){ cantOpen(e); }
   }, 20000);
 }
 async function editPage(fresh){   // the section on screen, or a new one after it
   const f = shownPage && files.find(q => q.id === shownPage.id); if(!f || !f.notes) return;
-  const n = shownPage.n, d = (await textsOf(f)).notes[n - 1], no = ++viewNo;
+  let n = shownPage.n; const d = (await textsOf(f)).notes[n - 1], no = ++viewNo;
+  const find = async ()=>{ const all = (await textsOf(f)).notes, i = d.u ? all.findIndex(q => q.u === d.u) : n - 1; if(i >= 0) n = i + 1; return { all, i }; };
   const form = document.createElement('form'), title = document.createElement('input'), body = document.createElement('textarea'), bar = document.createElement('div'), msg = document.createElement('p');
   const button = (text, go, type = 'button')=>{ const b = document.createElement('button'); b.type = type; b.textContent = text; if(go) b.onclick = go; bar.append(b); return b; };
   title.type = 'text'; title.maxLength = 120; title.value = fresh ? '' : d.title; title.placeholder = 'Title'; title.setAttribute('aria-label', 'Title');
   body.value = fresh ? '' : d.body; body.maxLength = SECTION_MAX; body.placeholder = 'Start a line with - for a list. Put `these marks` around a formula.'; body.setAttribute('aria-label', 'Notes');
   form.className = 'edit'; msg.className = 'note'; msg.setAttribute('aria-live', 'polite');
   button('Save', null, 'submit'); button('Cancel', ()=> showPage(f, n).catch(cantOpen));
-  if(!fresh){ button('New section', ()=> editPage(true)); const x = button('Delete', async ()=>{ if(x.dataset.sure !== '1'){ x.dataset.sure = '1'; x.textContent = 'Sure?'; setTimeout(()=>{ x.dataset.sure = ''; x.textContent = 'Delete'; }, 4000); return; } try{ await changeSection(f, n, null); await showPage(f, Math.min(n, f.pages)); }catch(e){ msg.textContent = e.message === 'last' ? 'That is the only section, so it stays.' : 'That could not be deleted.'; } }); }
+  if(!fresh){ button('New section', ()=> editPage(true)); const x = button('Delete', async ()=>{ if(x.dataset.sure !== '1'){ x.dataset.sure = '1'; x.textContent = 'Sure?'; setTimeout(()=>{ x.dataset.sure = ''; x.textContent = 'Delete'; }, 4000); return; } try{ if((await find()).i >= 0) await changeSection(f, n, null); await showPage(f, Math.min(n, f.pages)); }catch(e){ msg.textContent = e.message === 'last' ? 'That is the only section, so it stays.' : 'That could not be deleted.'; } }); }
   form.onsubmit = async e =>{
     e.preventDefault(); const t = title.value.replace(/\s+/g, ' ').trim(), b = body.value.trim();
     if(!t || !b){ msg.textContent = 'It needs a title and some text.'; return; }
     const next = { topic: d.topic, module: d.module, title: t, body: b.replace(/^(#{1,3} )/gm, ' $1'), on: today10() };
     try{
-      if(fresh){ const list = [...(await textsOf(f)).notes]; list.splice(n, 0, next); await saveNotes(f, list); await showPage(f, n + 1); }
+      const { all, i } = await find(), moved = !fresh && (i < 0 || !sameSection(all[i], d));
+      if(moved){ const list = [...all]; list.splice(i < 0 ? Math.min(n - 1, list.length) : n, 0, { ...next, title: i < 0 ? t : `${t.slice(0, 100)} (other version)` }); await saveNotes(f, list); await showPage(f, i < 0 ? Math.min(n, list.length) : n + 1); if(i >= 0) notice('Changed on your other device too. Both kept', 'OK', ()=>{}, 60000); }
+      else if(fresh){ const list = [...(await textsOf(f)).notes]; list.splice(n, 0, next); await saveNotes(f, list); await showPage(f, n + 1); }
       else { await changeSection(f, n, next); await showPage(f, n); }
     }catch(err){ msg.textContent = 'That could not be saved.'; }
   };
@@ -2173,7 +2363,7 @@ async function addToNotes(input){
     } else {
       if(list.length >= NOTES_SECTIONS){ say('Those notes are full, Sir.'); return; }
       const d = { topic: near ? near.topic : 'My Additions', module: near ? near.module : 'Added notes', title, body: text, on: today10() }; list.splice(placeFor3(list, d.topic, d.module), 0, d); await saveNotes(f, list);
-      notice(`Added to ${near ? near.module : 'Added notes'}`.slice(0, 60), 'Undo', async ()=>{ try{ const now = (await textsOf(f)).notes; const left = now.filter(q => q !== d && !(q.title === d.title && q.module === d.module && q.body === d.body)); if(left.length){ await saveNotes(f, left); if(shownPage && shownPage.id === f.id) await showPage(f, Math.min(shownPage.n, left.length)); } }catch(e){ cantOpen(e); } }, 20000);
+      notice(`Added to ${near ? near.module : 'Added notes'}`.slice(0, 60), 'Undo', async ()=>{ try{ const now = (await textsOf(f)).notes; const left = now.filter(q => q !== d && !sameSection(q, d)); if(left.length){ await saveNotes(f, left); if(shownPage && shownPage.id === f.id) await showPage(f, Math.min(shownPage.n, left.length)); } }catch(e){ cantOpen(e); } }, 20000);
     }
     log('Notes: added a section.', 'ok');
     if(shownPage && shownPage.id === f.id) await showPage(f, Math.min(shownPage.n, f.pages));
@@ -2298,11 +2488,15 @@ function drawFiles(){
     if(f.notes){ other.textContent = 'Save a copy'; other.onclick = async ()=>{ try{ const a = document.createElement('a'), url = URL.createObjectURL(new Blob([writeNotes((await textsOf(f)).notes)], { type: 'text/markdown' })); a.href = url; a.download = `${f.name}.md`; a.click(); setTimeout(()=> URL.revokeObjectURL(url), 10000); filesMsg('Saved to your downloads. That copy is not encrypted.'); }catch(e){ filesMsg('That could not be saved.'); } }; }
     else if(!f.local){ other.textContent = 'Make private'; other.onclick = async ()=>{ f.local = true; try{ await saveVault(); }catch(e){ f.local = false; } drawFiles(); }; }   // one way: a private file never becomes readable
     const pdf = document.createElement('button'); pdf.textContent = 'PDF'; pdf.setAttribute('aria-label', `Make a PDF of ${f.name}`); pdf.onclick = ()=> notesPdf(f, true);
-    words.append(name, what); row.append(words, open, ...(f.notes ? [pdf] : []), ...(f.local ? [] : [other]), del); list.append(row);
+    const sync = document.createElement('button'), said = document.createElement('span'); said.dataset.sync = f.id; said.textContent = syncSays(f);
+    sync.textContent = f.sync ? 'Code for another device' : 'Sync'; sync.onclick = ()=> shareNotes(f);
+    const stop = document.createElement('button'); stop.textContent = 'Stop sync'; stop.onclick = ()=>{ if(stop.dataset.sure !== '1'){ stop.dataset.sure = '1'; stop.textContent = 'Stop on every device?'; setTimeout(()=>{ stop.dataset.sure = ''; stop.textContent = 'Stop sync'; }, 4000); return; } stopSync(f); };
+    words.append(name, what, ...(f.sync ? [said] : [])); row.append(words, open, ...(f.notes ? [pdf] : []), ...(f.local ? [] : [other]), ...(f.notes && RELAY ? [sync] : []), ...(f.sync ? [stop] : []), del); list.append(row);
   });
 }
 document.getElementById('fileAdd').onclick = ()=> document.getElementById('filePick').click();
 document.getElementById('filePick').onchange = e =>{ const f = e.target.files[0]; e.target.value = ''; addFile(f); };
+document.getElementById('joinGo').onclick = ()=>{ const e = document.getElementById('joinCode'); joinNotes(e.value).then(()=>{ if(files.some(f => f.sync)) e.value = ''; }); };
 document.getElementById('privateAdd').onclick = ()=> document.getElementById('privatePick').click();
 document.getElementById('privatePick').onchange = e =>{ const f = e.target.files[0]; e.target.value = ''; addFile(f, true); };
 
@@ -4594,7 +4788,7 @@ function startVoice(onFirstSound, brief = ''){   // brief: which news brief this
     const cost = clip.length * (VOICE_PRICE[using] || 0) / 1000;
     billed += clip.length; clips++;
     if(!bill){ bill = spend({ voice: cost }, 'Voice', ()=> `${modelName(using)}: ${billed} characters in ${clips} ${clips === 1 ? 'clip' : 'clips'}`, approx); return; }
-    addToday('voice', cost); bill.total += cost; bill.approx = bill.approx || approx; renderCosts();
+    addToday('voice', cost); bill.total += cost; bill.kinds = { voice: bill.total }; bill.approx = bill.approx || approx; renderCosts();
   };
   let spoken = 0, played = 0, ended = false, stopped = false, failed = false, settle;
   const finished = new Promise(resolve=>{ settle = resolve; });
