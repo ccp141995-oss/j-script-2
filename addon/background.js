@@ -145,7 +145,7 @@ async function ask(m, url, sender, then = ''){   // then: the page he was headin
   const name = m.site.replace(/\s+/g, ' ').trim().slice(0, 30) || scopeOf(url.hostname);
   await browser.storage.session.set({ ask: { url: url.href, name, then } });
   const work = await getWork(), kept = work.own && await browser.tabs.get(work.own).catch(() => null), page = browser.runtime.getURL('sites.html?ask');
-  const tab = kept ? await browser.tabs.update(kept.id, { url: page, active: true }) : await browser.tabs.create({ url: page, active: true });
+  const tab = kept ? (await browser.tabs.update(kept.id, { url: page }), await bring(kept.id)) : await openFront(page);
   await setWork({ tab: tab.id, own: tab.id, site: name, jarvis: sender.tab.id, links: [] });
   return { ask: true, host: url.host, shown: true };
 }
@@ -187,7 +187,7 @@ async function find(m, sender){
 }
 async function go(target, site, m, sender){   // in his own tab, or a new one: never over a page you opened yourself
   const work = await getWork(), kept = work.own && await browser.tabs.get(work.own).catch(() => null);
-  const tab = kept ? await browser.tabs.update(kept.id, { url: target, ...(m.front && { active: true }) }) : await browser.tabs.create({ url: target, active: m.front });
+  const tab = kept ? (await browser.tabs.update(kept.id, { url: target }), m.front ? await bring(kept.id) : kept) : m.front ? await openFront(target) : await browser.tabs.create({ url: target, active: false });
   await setWork({ tab: tab.id, own: tab.id, site: site.name, jarvis: sender.tab.id, links: [] });
   await browser.storage.session.set({ last: tab.id });
   await wait(400);
@@ -208,7 +208,7 @@ function knownSearch(scope, to, query, { sort = '', min = 0, max = 0 } = {}){   
 
 // ---------- your other tabs ----------
 // He can see what is open, and use the tab you were last looking at. Reading one still needs its site to be trusted.
-const theirs = t => t && !t.incognito && /^https?:/.test(t.url || '') && !JARVIS.includes(t.url.split(/[?#]/)[0]);
+const theirs = t => t && !t.incognito && /^https?:/.test(t.url || '') && !JARVIS.includes(t.url.split(/[?#]/)[0]) && !t.url.startsWith(PAGE);
 browser.tabs.onActivated.addListener(async ({ tabId }) => {
   const t = await browser.tabs.get(tabId).catch(() => null);
   if(theirs(t) || (t && t.url === 'about:blank')) await browser.storage.session.set({ last: tabId });
@@ -234,7 +234,7 @@ const DO = {
     await browser.tabs.update(t.id, { active: true });
     return { ok: true };
   },
-  async hello(){ return { version: browser.runtime.getManifest().version, sites: (await Promise.all((await getSites()).map(s => approved(s.origin)))).filter(Boolean).map(s => ({ name: s.name, host: scopeOf(new URL(s.origin).hostname) })) }; },
+  async hello(){ return { version: browser.runtime.getManifest().version, place: canPlace, sites: (await Promise.all((await getSites()).map(s => approved(s.origin)))).filter(Boolean).map(s => ({ name: s.name, host: scopeOf(new URL(s.origin).hostname) })) }; },
   async open(m, sender){
     const { site, to, scope, asked } = await find(m, sender);
     if(!site) return asked;
@@ -275,7 +275,7 @@ const DO = {
   async move(m){   // scrolling, and back or forward. Nothing on the page is touched
     const work = await getWork();
     if(!work.tab) return { error: 'No page is open yet.' };
-    if(m.front) await browser.tabs.update(work.tab, { active: true });
+    if(m.front) await bring(work.tab);
     if(m.way === 'back' || m.way === 'forward'){
       try{ await (m.way === 'back' ? browser.tabs.goBack(work.tab) : browser.tabs.goForward(work.tab)); return { moved: true }; }catch(e){ return { moved: false }; }
     }
@@ -286,7 +286,7 @@ const DO = {
   async press(m){   // one harmless button, by name. What counts as harmless is decided in press.js, not by JARVIS or the page
     const here = await place(true);
     if(!here.ok) return here;
-    if(m.front) await browser.tabs.update(here.work.tab, { active: true });
+    if(m.front) await bring(here.work.tab);
     const done = await inside(here.work.tab, pressOne, [m.button, here.origin]) || { missing: true, choices: [] };
     if(done.moved) return { error: 'The page changed just then, Sir, so I pressed nothing.' };
     if(done.pressed) await wait(900);   // give the page a moment to react
@@ -304,7 +304,7 @@ const DO = {
     if(m.voice ? spokenRisk((work.names || [])[m.link - 1] || '', url) : m.auto && RISKY_LINK.test(`${(work.names || [])[m.link - 1]} ${url.pathname} ${url.search}`.replace(/[_/=&?-]+/g, ' '))) return { tap: true };
     if(!await approved(url.origin)) return ask({ ...m, site: scopeOf(url.hostname) }, new URL(url.origin + '/'), sender, address);
     await browser.storage.session.set({ last: work.tab });
-    await browser.tabs.update(work.tab, { url: address, ...(m.front && { active: true }) });
+    await browser.tabs.update(work.tab, { url: address }); if(m.front) await bring(work.tab);
     await wait(400);
     return { ...(await read()), shown: m.front };
   },
@@ -321,7 +321,7 @@ const DO = {
     if(!here.ok) return here;
     if(here.origin !== here.work.from) return { error: 'The page changed before I could fill it in. Try again.' };
     const result = await inside(here.work.tab, fillForm, [m.form, m.values, m.replace]);
-    if(result && !result.error) await browser.tabs.update(here.work.tab, { active: true });   // so you can check it
+    if(result && !result.error) await bring(here.work.tab);   // so you can check it
     return result || { error: "I couldn't fill in that form." };
   },
   async offer(m){   // asks on the page itself, so you don't have to switch back to JARVIS
@@ -339,7 +339,7 @@ const DO = {
     const readable = !!(await approved(url.origin)), work = await getWork(), id = readable ? work.own : work.map;
     const kept = id && await browser.tabs.get(id).catch(() => null);
     // Don't hold up the answer if the connection is slow: the tab is noted down whenever it is ready.
-    const opening = (kept ? browser.tabs.update(id, { url: url.href, active: true }) : browser.tabs.create({ url: url.href, active: true }))
+    const opening = (kept ? browser.tabs.update(id, { url: url.href }).then(() => bring(id)) : openFront(url.href))
       .then(tab => setWork(readable ? { tab: tab.id, own: tab.id, site: 'Google', jarvis: sender.tab.id, links: [] } : { map: tab.id, jarvis: sender.tab.id }));
     await Promise.race([opening, wait(2500)]);
     return { ok: true, readable, shown: true };
@@ -365,7 +365,7 @@ const DO = {
   async show(){
     const work = await getWork();
     if(!work.tab) return { error: 'No page is open yet.' };
-    await browser.tabs.update(work.tab, { active: true });
+    await bring(work.tab);
     return { ok: true };
   },
   async close(){
@@ -443,6 +443,8 @@ browser.runtime.onMessage.addListener((m, sender) => {
   // Only JARVIS's own page, in its main frame, may ask for anything.
   if(sender.id !== browser.runtime.id || !sender.tab || sender.frameId !== 0 || !JARVIS.includes((sender.url || '').split(/[?#]/)[0])) return;
   if(m && m.command === 'front') return inFront();   // doesn't wait for a page to load
+  if(m && sender.tab.windowId !== undefined) now = { win: sender.tab.windowId, home: m.home && m.home.width > 0 ? m.home : null, spread: m.spread === true };
+  if(m && Object.hasOwn(BOARD, m.command)){ const done = BOARD[m.command](m).catch(e => ({ none: true, error: String(e.message || e).slice(0, 150) })); return done; }   // doesn't wait for a web page to load
   if(!m || !Object.hasOwn(DO, m.command)) return;
   const job = line.then(() => run(m, sender)).catch(e => ({ error: `The add-on had a problem: ${String(e.message || e).slice(0, 150)}` }));
   line = job;

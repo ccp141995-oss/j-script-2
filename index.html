@@ -158,6 +158,15 @@
   .menu-row{display:block;width:100%;text-align:left;padding:12px 2px;background:none;border:none;border-bottom:1px solid var(--border);color:var(--text);font-family:var(--sans);cursor:pointer;}
   .menu-row b{display:block;font-size:15px;font-weight:600;}
   #pageView{position:fixed;z-index:3;top:calc(64px + var(--safe-t));left:0;right:0;max-width:900px;margin:0 auto;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden;}
+  .tab-row{display:flex;align-items:stretch;border-bottom:1px solid var(--border);background:var(--bg);}
+  #pageTabs{flex:1;min-width:0;display:flex;overflow-x:auto;scrollbar-width:none;position:relative;}
+  .tab{flex:none;display:flex;align-items:center;max-width:210px;border-right:1px solid var(--border);opacity:.7;} .tab.on{opacity:1;background:var(--panel);box-shadow:inset 0 2px 0 var(--accent,#7c5cff);}
+  .tab button,#pageHide{min-height:44px;background:none;border:none;color:var(--text);font-family:var(--sans);font-size:13px;cursor:pointer;}
+  .tab button:first-child{flex:1;min-width:0;padding:0 2px 0 12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;} .tab button:last-child{flex:none;width:40px;}
+  #pageHide{flex:none;width:44px;font-size:18px;border-left:1px solid var(--border);}
+  #pastList details{border-bottom:1px solid var(--border);padding:4px 2px;} #pastList summary{min-height:36px;padding:8px 0;font-size:15px;cursor:pointer;overflow-wrap:anywhere;} #pastList small{display:block;font-size:12px;opacity:.65;}
+  #pastList p{margin:0 0 10px;font-size:14px;line-height:1.5;white-space:pre-line;overflow-wrap:anywhere;} #pastList details div{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;}
+  #pastList details button{min-height:44px;padding:0 12px;background:none;border:1px solid var(--border);border-radius:8px;color:var(--text);font:inherit;font-size:13px;cursor:pointer;}
   .page-head{display:flex;align-items:center;gap:4px;padding:2px 4px 2px 14px;}
   .page-head b{flex:1;min-width:0;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
   .page-head button{width:44px;height:44px;flex:none;background:none;border:none;color:var(--text);font-size:20px;cursor:pointer;}
@@ -254,7 +263,8 @@
   </main>
 
   <div id="pageView" role="region" aria-label="Your notes" hidden>
-    <div class="page-head"><b id="pageName"></b><button id="pagePrev" aria-label="Previous page">‹</button><button id="pageNext" aria-label="Next page">›</button><button id="pageEdit" aria-label="Change these notes" hidden>✎</button><button id="pageZoom" aria-label="Zoom in or out">⤢</button><button id="pageClose" aria-label="Close the page">✕</button></div>
+    <div class="tab-row"><div id="pageTabs" role="group" aria-label="Open pages"></div><button id="pageHide" aria-label="Hide the pages and keep them open">▾</button></div>
+    <div class="page-head"><b id="pageName"></b><button id="pagePrev" aria-label="Previous page">‹</button><button id="pageNext" aria-label="Next page">›</button><button id="pageEdit" aria-label="Change these notes" hidden>✎</button><button id="pageAway" aria-label="Move this page to another monitor" title="Move to another monitor" hidden>⧉</button><button id="pageZoom" aria-label="Zoom in or out">⤢</button></div>
     <div id="pageRoom" tabindex="0"></div>
   </div>
 
@@ -267,6 +277,7 @@
     </div>
 
     <nav id="setMenu">
+      <button class="menu-row" data-open="history"><b>Chat history</b><span>Your past questions and his answers</span></button>
       <button class="menu-row" data-open="briefs"><b>News briefs</b><span>Morning and after the close</span></button>
       <button class="menu-row" data-open="profiles"><b>Profiles</b><span>Your details for filling in forms</span></button>
       <button class="menu-row" data-open="contacts"><b>Contacts</b><span>People he can call, text and email</span></button>
@@ -282,13 +293,22 @@
       <button class="action" id="lockBtn">LOCK NOW</button>
     </nav>
 
+    <section class="set-page" data-page="history" data-title="Chat history" hidden>
+      <label class="pick" for="pastFind">Search</label>
+      <input id="pastFind" type="text" maxlength="80" autocomplete="off">
+      <div id="pastList"></div>
+      <div class="toggle-row"><span>KEEP CHAT HISTORY</span><div class="switch on" id="pastToggle"></div></div>
+      <button class="action" id="pastClear">DELETE ALL HISTORY</button>
+      <p class="note">The last 60 days are kept, encrypted on this device. Each device keeps its own. Looking back here is free, and none of it is sent to Claude unless you ask again. It is not part of the memory backup.</p>
+    </section>
+
     <section class="set-page" data-page="files" data-title="My files" hidden>
-      <p class="note">He looks here before the web. Notes (.md or .txt) can be changed: open a section and tap the pencil, or say "add that to my notes". A private PDF, such as a book, he can only find and open for you.</p>
+      <p class="note">He looks here before the web. Notes (.md or .txt) can be changed: open a section and tap the pencil, or say "add that to my notes". A private PDF, such as a book, he can only find and open for you. You can pick several files at once.</p>
       <button class="action main" id="fileAdd">ADD NOTES HE CAN READ</button>
-      <input type="file" id="filePick" accept=".pdf,.md,.markdown,.txt,application/pdf,text/markdown,text/plain" hidden>
-      <button class="action" id="privateAdd">ADD A PRIVATE PDF</button>
-      <input type="file" id="privatePick" accept=".pdf,application/pdf" hidden>
-      <p class="note" id="filesMsg" aria-live="polite"></p>
+      <input type="file" id="filePick" accept=".pdf,.md,.markdown,.txt,application/pdf,text/markdown,text/plain" multiple hidden>
+      <button class="action" id="privateAdd">ADD PRIVATE PDFS</button>
+      <input type="file" id="privatePick" accept=".pdf,application/pdf" multiple hidden>
+      <p class="note" id="filesMsg" aria-live="polite" style="white-space:pre-line;"></p>
       <div id="fileList"></div>
       <label class="pick" for="joinCode">Code from your other device</label>
       <input id="joinCode" type="text" maxlength="24" autocomplete="off" autocapitalize="characters" spellcheck="false">
@@ -440,6 +460,9 @@
       <p class="note" id="awakeMsg" aria-live="polite"></p>
       <label class="pick" for="claudeModel">Claude answers with</label>
       <select class="pick-select" id="claudeModel"></select>
+      <div class="toggle-row"><span>USE MY OTHER MONITORS</span><div class="switch on" id="spreadToggle"></div></div>
+      <button class="action" id="spreadLook" hidden>LOOK FOR MONITORS AGAIN</button>
+      <p class="note" id="spreadNote"></p>
     </section>
 
     <section class="set-page" data-page="security" data-title="Security" hidden>

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "JARVIS site reader",
-  "version": "1.8.1",
+  "version": "1.9.0",
   "description": "Lets JARVIS see your tabs, read and search sites you trust, fill in forms and press simple buttons when asked. He can't check out.",
   "icons": { "192": "icon-192.png" },
   "browser_specific_settings": {
@@ -15,7 +15,7 @@
   },
   "permissions": ["storage", "scripting", "tabs"],
   "optional_host_permissions": ["https://*/*"],
-  "background": { "scripts": ["hosts.js", "forms.js", "press.js", "pdfread.js", "background.js"] },
+  "background": { "scripts": ["hosts.js", "forms.js", "press.js", "pdfread.js", "background.js", "screens.js"] },
   "content_scripts": [{
     "matches": ["https://ccp141995-oss.github.io/j-script-2/", "https://ccp141995-oss.github.io/j-script-2/index.html"],
     "js": ["bridge.js"], "run_at": "document_start"
