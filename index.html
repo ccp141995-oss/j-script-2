@@ -235,6 +235,7 @@
     </div>
 
     <nav id="setMenu">
+      <button class="menu-row" data-open="briefs"><b>News briefs</b><span>Morning and after the close</span></button>
       <button class="menu-row" data-open="profiles"><b>Profiles</b><span>Your details for filling in forms</span></button>
       <button class="menu-row" data-open="contacts"><b>Contacts</b><span>People he can call, text and email</span></button>
       <button class="menu-row" data-open="web"><b>Websites</b><span>Trusted sites and web lookup</span></button>
@@ -246,6 +247,16 @@
       <button class="menu-row" data-open="activity"><b>Activity</b><span>Costs, what he heard and the log</span></button>
       <button class="action" id="lockBtn">LOCK NOW</button>
     </nav>
+
+    <section class="set-page" data-page="briefs" data-title="News briefs" hidden>
+      <p class="note">A short summary of the main Bloomberg and CNBC stories, on days the New York market is open. You get a notification; tap it and he reads it out. You can also ask for "my brief". Hearing the same one again is free.</p>
+      <div class="toggle-row"><span>MORNING (ready by 7:00 am)</span><div class="switch" id="briefAm"></div></div>
+      <div class="toggle-row"><span>AFTER THE CLOSE (4:20 pm New York)</span><div class="switch" id="briefPm"></div></div>
+      <p class="note" id="briefMsg" aria-live="polite"></p>
+      <button class="action" id="briefPlay" hidden>PLAY THE LATEST</button>
+      <button class="action" id="briefNow">MAKE ONE NOW</button>
+      <p class="note" id="briefState"></p>
+    </section>
 
     <section class="set-page" data-page="profiles" data-title="Profiles" hidden>
       <p class="note">When a page has a form, he asks whether to fill it in from one of these. They stay encrypted on this device. Claude sees only the labels, such as "Postal code", never your answers.</p>
