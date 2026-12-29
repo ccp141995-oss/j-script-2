@@ -35,7 +35,10 @@ self.addEventListener('fetch', (e) => {
 // The relay's nudge that a news brief is ready. It carries no text, so the words come from the time of day.
 self.addEventListener('push', (e) => {
   const hour = new Date().getHours(), kind = hour >= 5 && hour < 11 ? 'morning' : hour >= 13 && hour < 18 ? 'closing' : 'news';
-  e.waitUntil(self.registration.showNotification('JARVIS', { body: `Your ${kind} brief is ready, Sir.`, tag: 'jarvis-brief', renotify: true, icon: './icon-192.png' }));
+  const shown = self.registration.showNotification('JARVIS', { body: `Your ${kind} brief is ready, Sir.`, tag: 'jarvis-brief', renotify: true, icon: './icon-192.png' });
+  // If JARVIS is open, tell him too, so the brief is offered on his own screen even if the phone hides the notification.
+  const tell = (how) => self.clients.matchAll({ type: 'window' }).then((all) => all.forEach((c) => c.postMessage(how)));
+  e.waitUntil(shown.then(() => tell('jarvis-brief-shown'), () => tell('jarvis-brief-hidden')));
 });
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
