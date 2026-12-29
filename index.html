@@ -157,6 +157,14 @@
   #setBack{margin-left:-14px;font-size:28px;line-height:1;}
   .menu-row{display:block;width:100%;text-align:left;padding:12px 2px;background:none;border:none;border-bottom:1px solid var(--border);color:var(--text);font-family:var(--sans);cursor:pointer;}
   .menu-row b{display:block;font-size:15px;font-weight:600;}
+  #pageView{position:fixed;z-index:3;top:calc(64px + var(--safe-t));left:0;right:0;max-width:900px;margin:0 auto;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden;}
+  .page-head{display:flex;align-items:center;gap:4px;padding:2px 4px 2px 14px;}
+  .page-head b{flex:1;min-width:0;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .page-head button{width:44px;height:44px;flex:none;background:none;border:none;color:var(--text);font-size:20px;cursor:pointer;}
+  .page-head button:disabled{opacity:.3;}
+  #pageRoom{flex:1;min-height:0;overflow:auto;background:#fff;}
+  #pageRoom canvas{display:block;width:100%;height:auto;}
+  #pageView.big #pageRoom canvas{width:200%;}
   .routine{display:flex;align-items:center;gap:12px;padding:12px 2px;border-bottom:1px solid var(--border);font-size:15px;}
   .routine div{flex:1;min-width:0;overflow-wrap:anywhere;}
   .routine span{display:block;margin-top:2px;font-size:13px;color:rgba(230,225,255,.7);}
@@ -231,6 +239,11 @@
     <div class="chips" id="chips"></div>
   </main>
 
+  <div id="pageView" role="region" aria-label="Your notes" hidden>
+    <div class="page-head"><b id="pageName"></b><button id="pagePrev" aria-label="Previous page">‹</button><button id="pageNext" aria-label="Next page">›</button><button id="pageZoom" aria-label="Zoom in or out">⤢</button><button id="pageClose" aria-label="Close the page">✕</button></div>
+    <div id="pageRoom" tabindex="0"></div>
+  </div>
+
   <div class="backdrop" id="backdrop"></div>
   <div class="drawer" id="drawer" role="dialog" aria-labelledby="setTitle">
     <div class="set-head">
@@ -244,6 +257,7 @@
       <button class="menu-row" data-open="profiles"><b>Profiles</b><span>Your details for filling in forms</span></button>
       <button class="menu-row" data-open="contacts"><b>Contacts</b><span>People he can call, text and email</span></button>
       <button class="menu-row" data-open="web"><b>Websites</b><span>Trusted sites and web lookup</span></button>
+      <button class="menu-row" data-open="files"><b>My files</b><span>Your notes and PDFs, for him to look things up in</span></button>
       <button class="menu-row" data-open="music"><b>Music</b><span>Spotify</span></button>
       <button class="menu-row" data-open="voice"><b>Voice</b><span>Listening, speaking and "Hey Jarvis"</span></button>
       <button class="menu-row" data-open="memory"><b>Memory</b><span>What he remembers, and backups</span></button>
@@ -253,6 +267,15 @@
       <button class="menu-row" data-open="activity"><b>Activity</b><span>Costs, what he heard and the log</span></button>
       <button class="action" id="lockBtn">LOCK NOW</button>
     </nav>
+
+    <section class="set-page" data-page="files" data-title="My files" hidden>
+      <p class="note">Add your notes as a PDF and he looks there before the web. Try "walk me through modified duration" or "open page 212 of my notes".</p>
+      <button class="action main" id="fileAdd">ADD A PDF</button>
+      <input type="file" id="filePick" accept=".pdf,application/pdf" hidden>
+      <p class="note" id="filesMsg" aria-live="polite"></p>
+      <div id="fileList"></div>
+      <p class="note">Files are encrypted and stay on this device, so add them on each one. Only the few pages that suit a question go to Claude. They are not part of the memory backup.</p>
+    </section>
 
     <section class="set-page" data-page="music" data-title="Music" hidden>
       <p class="note" id="musicMsg" aria-live="polite"></p>

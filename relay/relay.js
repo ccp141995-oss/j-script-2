@@ -12,7 +12,7 @@
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 6;                                  // shown on the relay's own page, to see that an update arrived
+const VERSION = 7;                                  // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -116,8 +116,11 @@ const ROUTES = {
       if(t.type !== 'web_search_20250305' || !(t.max_uses > 0 && t.max_uses <= SEARCHES)) refuse(400, 'The relay does not allow that tool.');
       searches += t.max_uses;
     }
+    const pictures = { n: 0, bytes: 0 };   // Claude charges a picture by its size on the page, at most about 4,800 tokens, not by its bytes
+    for(const m of Array.isArray(q.messages) ? q.messages : []) for(const c of m && Array.isArray(m.content) ? m.content : []) if(c && c.type === 'image' && c.source && c.source.type === 'base64' && typeof c.source.data === 'string'){ pictures.n++; pictures.bytes += c.source.data.length; }
+    if(pictures.n > 2) refuse(400, 'The relay does not allow that many pictures.');
     return { url: 'https://api.anthropic.com/v1/messages', headers: { 'content-type': 'application/json', 'x-api-key': env.ANTHROPIC_KEY, 'anthropic-version': '2023-06-01' }, body,
-      cost: body.byteLength / 3.5 * price[1] / 1e6 + 1000 * price[3] / 1e6 + searches * SEARCH_PRICE, price };
+      cost: (body.byteLength - pictures.bytes + pictures.n * 5000 * 3.5) / 3.5 * price[1] / 1e6 + 1000 * price[3] / 1e6 + searches * SEARCH_PRICE, price };
   },
   'POST /speak': async (env, body, voice) => {
     let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){ refuse(400, 'That was not a valid request.'); }
