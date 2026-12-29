@@ -38,7 +38,7 @@ const keys = {
 };
 
 let testing = localStorage.getItem('jarvis_testing') === '1';   // testing: nothing goes to ElevenLabs, so no voice and no microphone
-const state = { cheapSearch: true, autoSpeak: true, webLookup: true, showResponseText: true, busy: false, locked: true };
+const state = { musicHush: true, cheapSearch: true, autoSpeak: true, webLookup: true, showResponseText: true, busy: false, locked: true };
 
 const els = {
   caption: document.getElementById('caption'),
@@ -50,6 +50,7 @@ const els = {
   autoSpeakToggle: document.getElementById('autoSpeakToggle'),
   webToggle: document.getElementById('webToggle'),
   cheapToggle: document.getElementById('cheapToggle'),
+  hushToggle: document.getElementById('hushToggle'),
   textVisToggle: document.getElementById('textVisToggle'),
   drawer: document.getElementById('drawer'),
   backdrop: document.getElementById('backdrop'),
@@ -402,6 +403,7 @@ function showLock(mode, askFinger){
 }
 function lockNow(askFinger){
   if(!vaultKey) return;
+  if(musicHold){ const d = musicHold; letMusicBe(); askMusic('PUT', resumeAt(d)).catch(()=>{}); }
   keys.anthropic = keys.eleven = keys.baseInstructions = ''; keys.relay = null; phoneKey = null; memories = []; discussions = []; traits = []; profiles = []; editing = null; drawProfiles(); contacts = []; editContact = null; drawContacts(); routines = []; lastRun = null; drawRoutines(); forgetFiles(); spotify = null; musicPass = null; clearInterval(musicTimer); drawMusic(); hideReady(); notices = []; heard = []; renderHeard();
   vaultKey = vaultSalt = null; state.locked = true; costs = []; renderCosts();
   endSession(); keepAwake(); liveToken = null;
@@ -656,13 +658,15 @@ function renderChips(){
 
 // ---------- toggles ----------
 // These three are remembered on this device.
-const KEPT = { cheapSearch: 'jarvis_cheap', autoSpeak: 'jarvis_speak', webLookup: 'jarvis_web', showResponseText: 'jarvis_text' };
+const KEPT = { musicHush: 'jarvis_hush', cheapSearch: 'jarvis_cheap', autoSpeak: 'jarvis_speak', webLookup: 'jarvis_web', showResponseText: 'jarvis_text' };
 for(const k in KEPT) if(localStorage.getItem(KEPT[k]) === '0') state[k] = false;
 const keepSwitch = k =>{ try{ localStorage.setItem(KEPT[k], state[k] ? '1' : '0'); }catch(e){} };
 els.webToggle.classList.toggle('on', state.webLookup);
 els.caption.classList.toggle('hidden-text', !state.showResponseText);
 els.autoSpeakToggle.classList.toggle('on', state.autoSpeak);
 els.autoSpeakToggle.onclick = ()=>{ state.autoSpeak = !state.autoSpeak; els.autoSpeakToggle.classList.toggle('on', state.autoSpeak); keepSwitch('autoSpeak'); };
+els.hushToggle.classList.toggle('on', state.musicHush);
+els.hushToggle.onclick = ()=>{ state.musicHush = !state.musicHush; els.hushToggle.classList.toggle('on', state.musicHush); keepSwitch('musicHush'); };
 els.cheapToggle.classList.toggle('on', state.cheapSearch);
 els.cheapToggle.onclick = ()=>{ state.cheapSearch = !state.cheapSearch; els.cheapToggle.classList.toggle('on', state.cheapSearch); keepSwitch('cheapSearch'); };
 els.webToggle.onclick = ()=>{ state.webLookup = !state.webLookup; els.webToggle.classList.toggle('on', state.webLookup); keepSwitch('webLookup'); };
@@ -1675,6 +1679,34 @@ function drawRoutines(){
   });
 }
 
+// ---------- pausing the music while you talk ----------
+// "Hey Jarvis", or holding the mic, pauses Spotify if it is playing. It carries on once the conversation has gone quiet.
+let musicHold = null, holdTry = 0, calmSince = 0;   // musicHold: { device, at } while the music is paused only because you are talking
+async function hushMusic(){
+  calmSince = 0;
+  if(musicHold || !state.musicHush || !spotify || !spotify.refresh) return;
+  const go = ++holdTry;
+  try{
+    const p = await askMusic('GET', '/me/player');
+    if(go !== holdTry || state.locked || !p || !p.is_playing) return;
+    musicHold = { device: (p.device && p.device.id) || '', at: Date.now() };
+    await askMusic('PUT', '/me/player/pause');
+  }catch(e){ if(go === holdTry) musicHold = null; log(`Music could not be paused: ${e.message}`, 'warn'); }
+}
+const letMusicBe = ()=>{ musicHold = null; holdTry++; };   // you have told the music what to do, so it isn't started or stopped behind your back
+const resumeAt = d => `/me/player/play${d.device ? `?device_id=${encodeURIComponent(d.device)}` : ''}`;
+setInterval(async ()=>{
+  if(!musicHold) return;
+  if(turn || voiceNow || searches.length || listening || capture || ackPlaying || followDue && handsMic || els.micBtn.disabled || state.busy){ calmSince = 0; return; }
+  if(!calmSince){ calmSince = Date.now(); return; }
+  if(Date.now() - calmSince < 1200) return;
+  const d = musicHold; letMusicBe();
+  if(Date.now() - d.at > 15 * 60000) return;   // a long talk: you have probably moved on
+  const go = holdTry;
+  try{ const p = await askMusic('GET', '/me/player'); if(go !== holdTry || state.locked || p && p.is_playing) return; await askMusic('PUT', resumeAt(d)); }
+  catch(e){ log(`Music could not be started again: ${e.message}`, 'warn'); }
+}, 300);
+
 // ---------- your files ----------
 // PDFs you add in Settings. They are read, searched and drawn on this device; only the pages that suit a question go to Claude.
 const FILE_MB = 100, FILE_PAGES = 3000, FILE_LIMIT = 10, FILE_CHARS = 14000;
@@ -2068,20 +2100,23 @@ async function playMusic(input, hands){
   const say = words => sayAfter('music', words), quiet = words =>{ setCaption(words, false); if(hands) reopenFollow('the music'); };
   if(!spotify || !spotify.refresh){ say('Spotify is not connected, Sir. It takes a minute in Settings, under Music.'); return; }
   musicUsed = Date.now(); clearInterval(musicTimer);
+  if(!musicHold) holdTry++;   // a pause still on its way would now come too late
   const task = String(input.do || '');
   try{
     if(task === 'now' || task === 'volume'){
       const p = await askMusic('GET', '/me/player'), x = p && p.item;
-      if(task === 'now'){ say(x && p.is_playing ? `${String(x.name).slice(0, 80)}, by ${listed((x.artists || []).map(a => String(a.name).slice(0, 40)).slice(0, 2)) || 'someone unnamed'}.` : 'Nothing is playing, Sir.'); return; }
+      if(task === 'now'){ say(x && (p.is_playing || musicHold) ? `${String(x.name).slice(0, 80)}, by ${listed((x.artists || []).map(a => String(a.name).slice(0, 40)).slice(0, 2)) || 'someone unnamed'}.` : 'Nothing is playing, Sir.'); return; }
       if(!p || !p.device){ say('Nothing is playing, Sir.'); return; }
       if(p.device.supports_volume === false){ say("Spotify won't let me change the volume on that one, Sir. The buttons on the side will."); return; }
       const level = Math.max(0, Math.min(100, Math.round(input.step ? (p.device.volume_percent || 0) + input.step : Number(input.level)))); if(!Number.isFinite(level)) return;
       await askMusic('PUT', `/me/player/volume?volume_percent=${level}`); quiet(`Volume ${level}.`); return;
     }
+    if(task === 'pause' && musicHold){ letMusicBe(); quiet('Paused.'); return; }
+    if(task === 'pause') letMusicBe();
     if(task === 'pause' || task === 'next' || task === 'previous'){ await askMusic(task === 'pause' ? 'PUT' : 'POST', `/me/player/${task}`); quiet(task === 'pause' ? 'Paused.' : task === 'next' ? 'Next one.' : 'Back one.'); return; }
     const what = String(input.what || '').trim(), pick = task === 'play' && what ? await findMusic(what, input.kind) : null;
     if(task === 'play' && what && !pick){ say(input.kind === 'mine' ? `I can't see a playlist of yours called ${what.slice(0, 40)}, Sir.` : `I couldn't find ${what.slice(0, 40)} on Spotify, Sir.`); return; }
-    const start = async ()=>{ const id = await musicDevice(); if(id === null) return false; await askMusic('PUT', `/me/player/play${id ? `?device_id=${encodeURIComponent(id)}` : ''}`, pick ? pick.body : undefined); return true; };
+    const start = async ()=>{ const id = await musicDevice(); if(id === null) return false; await askMusic('PUT', `/me/player/play${id ? `?device_id=${encodeURIComponent(id)}` : ''}`, pick ? pick.body : undefined); letMusicBe(); return true; };
     const label = pick ? `Playing ${String(pick.name).slice(0, 100)}.` : 'Carrying on.';
     if(await start()){ quiet(label); return; }
     // Spotify has to be open somewhere first. Offer to open it, then start as soon as it shows up.
@@ -2412,7 +2447,7 @@ function sayAfter(topic, text){   // something to add once he has finished what 
 const SETTINGS = [
   ['testing mode', 'testingToggle'],  ['speak replies', 'autoSpeakToggle'], ['hey jarvis', 'wakeToggle'], ['wake sensitivity', 'wakeLevel'], ['listen live', 'liveToggle'],
   ['bluetooth microphone', 'bluetoothPick'], ['voice', 'voiceSelect'], ['voice delivery', 'voiceDelivery'], ['voice model', 'voiceModel'], ['speech model', 'speechModel'],
-  ['show response text', 'textVisToggle'], ['keep screen on', 'awakeToggle'], ['claude model', 'claudeModel'], ['web lookup', 'webToggle'], ['cheaper lookups', 'cheapToggle'],
+  ['show response text', 'textVisToggle'], ['keep screen on', 'awakeToggle'], ['claude model', 'claudeModel'], ['web lookup', 'webToggle'], ['cheaper lookups', 'cheapToggle'], ['pause music when called', 'hushToggle'],
   ['remember across chats', 'memoryToggle'], ['learn my style', 'styleToggle']
 ].map(([name, id])=> ({ name, id }));
 const PAGES = ['menu', 'files', 'music', 'briefs', 'profiles', 'contacts', 'web', 'voice', 'memory', 'personality', 'display', 'security', 'activity'];
@@ -3273,7 +3308,7 @@ async function startListening(){
   if(!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) || typeof MediaRecorder === 'undefined'){
     setCaption("This browser can't record audio here. Open JARVIS from its https address in Chrome.", false); return;
   }
-  primeAudio();
+  primeAudio(); hushMusic();
   hushSearches();
   endLive(); dropDraft(); draftsUsed = 0;
   cancelTurn();     // holding the mic interrupts JARVIS, even mid-answer
@@ -3530,7 +3565,7 @@ function heardName(score){
   log(`Heard "Hey Jarvis" (${Math.round(score * 100)}% sure).`, 'ok');
   noteUse(); follows = 0; followDue = false;
   dropCapture();
-  interrupt();
+  interrupt(); hushMusic();
   handsMic.port.postMessage('reset');
   const call = ++calling, c = startCapture({ sound: recentSound.slice() });
   setCaption('Listening…', true);
