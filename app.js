@@ -3193,34 +3193,42 @@ async function openMic(){
 // Bluetooth can't carry good sound while its own mic is open. So with a headset connected, JARVIS listens
 // through the phone's mic (the default), or closes the mic while he talks, or puts up with call quality.
 const BLUETOOTH = 'jarvis_bluetooth';
-const BLUETOOTH_CHOICES = [['phone', "Listen with the phone's mic (default)"], ['rest', 'Headset mic, closed while he talks'], ['headset', 'Headset mic, always open (call quality)']];
+const BLUETOOTH_CHOICES = [['phone', "Listen with the phone or PC's own mic (default)"], ['plain', 'Keep music clear (plainer mic sound)'], ['rest', 'Headset mic, closed while he talks'], ['headset', 'Headset mic, always open (call quality)']];
 let bluetooth = BLUETOOTH_CHOICES.some(c => c[0] === localStorage.getItem(BLUETOOTH)) ? localStorage.getItem(BLUETOOTH) : 'phone';
 let lastMic = '';
-async function phoneMicId(){   // the phone's own mic, if a Bluetooth headset is connected
-  if(bluetooth !== 'phone' || !navigator.mediaDevices.enumerateDevices) return '';
-  const mics = (await navigator.mediaDevices.enumerateDevices().catch(()=> [])).filter(d => d.kind === 'audioinput');
-  const own = mics.find(d => /^speakerphone$/i.test(d.label.trim()));
-  return own && mics.some(d => /bluetooth/i.test(d.label)) ? own.deviceId : '';
+// On a PC, Bluetooth mics are told apart by name. Chrome adds "(Bluetooth)"; Firefox only gives Windows' own name.
+const wireless = label => /bluetooth|hands-?free|airpods|\bbuds/i.test(label) || /\bheadset \(/i.test(label) && !/usb|wired|realtek/i.test(label);
+const NOT_A_MIC = /stereo mix|virtual|cable output|voicemod|monitor of|steam streaming/i;
+async function ownMicId(){   // the phone's or PC's own mic, if a Bluetooth one would be used otherwise
+  if(!(bluetooth === 'phone' || bluetooth === 'plain' && !ANDROID) || !navigator.mediaDevices.enumerateDevices) return '';
+  const mics = (await navigator.mediaDevices.enumerateDevices().catch(()=> [])).filter(d => d.kind === 'audioinput' && d.label);
+  if(!mics.length) return '';
+  if(ANDROID){ const own = mics.find(d => /^speakerphone$/i.test(d.label.trim())); return own && mics.some(d => /bluetooth/i.test(d.label)) ? own.deviceId : ''; }
+  if(!wireless((mics.find(d => d.deviceId === 'default') || mics[0]).label)) return '';   // the usual mic isn't Bluetooth, so leave it
+  const own = mics.find(d => !['default', 'communications'].includes(d.deviceId) && !wireless(d.label) && !NOT_A_MIC.test(d.label));
+  return own ? own.deviceId : '';
 }
 async function askForMic(){
-  const ask = (echoCancellation, id) => navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation, noiseSuppression: true, autoGainControl: true, ...(id ? { deviceId: { exact: id } } : {}) } });
+  // "Keep music clear" asks for the bare mic: on some phones, choosing a mic by name or having the phone clean up the sound is enough to start call mode.
+  const tidy = bluetooth !== 'plain';
+  const ask = (echoCancellation, id) => navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation, noiseSuppression: tidy || echoCancellation, autoGainControl: tidy || echoCancellation, ...(id ? { deviceId: { exact: id } } : {}) } });
   const open = async id =>{
     try{ return await ask(false, id); }
     catch(err){
       if(err.name === 'NotAllowedError' || err.name === 'NotFoundError') throw err;
-      if(id) return open('');   // the phone's mic isn't available after all
+      if(id) return open('');   // that mic isn't available after all
       log('This phone only opens the mic in call mode, so his voice may sound thinner.', 'warn');
       return ask(true);
     }
   };
-  const id = await phoneMicId();
+  const id = await ownMicId();
   let stream = await open(id);
   if(!id){   // the very first time, Chrome only names the mics once you have allowed them
-    const late = await phoneMicId();
+    const late = await ownMicId();
     if(late){ stream.getTracks().forEach(t => t.stop()); stream = await open(late); }
   }
   const name = stream.getAudioTracks()[0].label;
-  if(name !== lastMic){ lastMic = name; log(`Listening through: ${name || 'default mic'}.`); }
+  if(name !== lastMic){ lastMic = name; log(`Listening through: ${name || 'default mic'}.${wireless(name) ? ' That is a Bluetooth mic, so other sound drops to call quality while it is open.' : ''}`, wireless(name) ? 'warn' : ''); }
   return stream;
 }
 async function transcribe(blob, seconds){
