@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "JARVIS site reader",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "description": "Lets JARVIS see your tabs, read and search sites you trust, fill in forms and press simple buttons when asked. He can't check out.",
   "icons": { "192": "icon-192.png" },
   "browser_specific_settings": {

@@ -20,7 +20,7 @@ if(what === 'check'){
 } else if(what === 'publish'){
   const files = readdirSync(dir).filter(f => f.endsWith('.xpi'));
   if(files.length !== 1) stop(`Expected one signed file, found ${files.length}.`);
-  const from = `${dir}/${files[0]}`, inside = name => execFileSync('unzip', ['-p', from, name]);
+  const from = `${dir}/${files[0]}`, inside = name => execFileSync('unzip', ['-p', from, name], { maxBuffer: 64 * 1024 * 1024 });
   if(!execFileSync('unzip', ['-Z1', from], { encoding: 'utf8' }).split('\n').includes('META-INF/mozilla.rsa')) stop('That file is not signed by Mozilla.');
   const m = JSON.parse(inside('manifest.json'));
   if(m.version !== version || m.browser_specific_settings.gecko.id !== id) stop('The signed file is not this add-on or this version.');
