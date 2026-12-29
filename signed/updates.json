@@ -3,9 +3,9 @@
     "site-reader-b1ae069b@jarvis.ccp141995": {
       "updates": [
         {
-          "version": "1.8.1",
-          "update_link": "https://raw.githubusercontent.com/ccp141995-oss/j-script-2/main/signed/jarvis-site-reader-1.8.1.xpi",
-          "update_hash": "sha256:8d0e906c1bc20d48dbfa510533d0742da4a025e9d92db5e43154903b5ae152e0"
+          "version": "1.9.0",
+          "update_link": "https://raw.githubusercontent.com/ccp141995-oss/j-script-2/main/signed/jarvis-site-reader-1.9.0.xpi",
+          "update_hash": "sha256:ee7cde579fe4c22f41a49f678d76d4088112c710eaed781142ede4f8acb40335"
         }
       ]
     }
