@@ -66,10 +66,10 @@
     position:absolute;bottom:0;left:50%;transform:translateX(-50%);width:min(100%,760px);min-height:84px;max-height:var(--tall,60vh);overflow-y:auto;overscroll-behavior:contain;
     text-align:center;font-size:16px;line-height:1.55;color:var(--text);padding:0 8px;overflow-wrap:anywhere;outline:none;scrollbar-width:thin;scrollbar-color:var(--accent-dim) transparent;
   }
-  .caption.long{text-align:left;padding:14px 10px;text-shadow:0 0 6px var(--bg),0 0 12px var(--bg);
+  .caption.long{text-align:left;padding:14px 10px;color:#fff;text-shadow:0 0 2px var(--bg),0 0 4px var(--bg),0 0 7px var(--bg);
     -webkit-mask-image:linear-gradient(transparent,#000 14px,#000 calc(100% - 14px),transparent);mask-image:linear-gradient(transparent,#000 14px,#000 calc(100% - 14px),transparent);}
   .caption.long:focus-visible{box-shadow:inset 0 0 0 1px var(--violet);}
-  .sphere-shell{transition:opacity .35s;} main:has(.caption.long:not(.hidden-text)) .sphere-shell{opacity:.28;}
+  .sphere-shell{transition:opacity .35s;} main:has(.caption.long:not(.hidden-text)) .sphere-shell{opacity:1;}
   .caption{white-space:pre-line;}
   .caption.pending{color:var(--dim);font-style:italic;}
   .caption.hidden-text{display:none;}
@@ -293,7 +293,7 @@
       <button class="menu-row" data-open="contacts"><b>Contacts</b><span>People he can call, text and email</span></button>
       <button class="menu-row" data-open="web"><b>Websites</b><span>Trusted sites and web lookup</span></button>
       <button class="menu-row" data-open="files"><b>My files</b><span>Your notes and PDFs, for him to look things up in</span></button>
-      <button class="menu-row" data-open="sheets"><b>Google Sheets</b><span>Sheets he keeps for you in his own account</span></button>
+      <button class="menu-row" data-open="sheets"><b>Google Drive and Sheets</b><span>What he keeps, and can read, in his own account</span></button>
       <button class="menu-row" data-open="music"><b>Music</b><span>Spotify</span></button>
       <button class="menu-row" data-open="voice"><b>Voice</b><span>Listening, speaking and "Hey Jarvis"</span></button>
       <button class="menu-row" data-open="memory"><b>Memory</b><span>What he remembers, and backups</span></button>
@@ -310,7 +310,7 @@
       <div id="pastList"></div>
       <div class="toggle-row"><span>KEEP CHAT HISTORY</span><div class="switch on" id="pastToggle"></div></div>
       <button class="action" id="pastClear">DELETE ALL HISTORY</button>
-      <p class="note">The last 60 days are kept, encrypted on this device. Each device keeps its own. Looking back here is free, and none of it is sent to Claude unless you ask again. It is not part of the memory backup.</p>
+      <p class="note">The last 60 days are kept, encrypted on this device. Each device keeps its own. Looking back here is free. When he has been closed, he picks up your last conversation again if it was in the past week, and that part goes to Claude with your next question. Tap New chat to start clean. It is not part of the memory backup.</p>
     </section>
 
     <section class="set-page" data-page="files" data-title="My files" hidden>
@@ -328,12 +328,12 @@
       <p class="note">PDFs are encrypted and stay on this device, so add them on each one. A private PDF is searched and shown here, and nothing in it is ever sent anywhere. That can't be switched off; to change it, delete the file and add it the other way. Files are not part of the memory backup.</p>
     </section>
 
-    <section class="set-page" data-page="sheets" data-title="Google Sheets" hidden>
+    <section class="set-page" data-page="sheets" data-title="Google Drive and Sheets" hidden>
       <p class="note" id="sheetsMsg" aria-live="polite"></p>
       <button class="action main" id="sheetsGo">CONNECT GOOGLE</button>
       <a class="action main" id="sheetsLink" target="_blank" rel="noopener noreferrer" hidden style="display:flex;align-items:center;justify-content:center;min-height:52px;margin:10px 0;border-radius:6px;background:linear-gradient(90deg,#3f6cff,#8a3aff);color:#fff;font-size:15px;font-weight:600;text-decoration:none;">OPEN GOOGLE'S SIGN-IN</a>
-      <p class="note">He uses a Google account of his own and only sees sheets he made there. He can make them, read them and change them, each with an Undo. He can't share a sheet, or open your own Google files.</p>
-      <p class="note">When you ask about a sheet, the cells he reads go to Claude, so keep account numbers out of them.</p>
+      <p class="note">He uses a Google account of his own, and can read every file in its Drive, including any that you share with it. He can only change files he made himself, each with an Undo. He can't share anything, and can't see your own Google account.</p>
+      <p class="note">When you ask about a file or a sheet, the parts he reads go to Claude, so keep private PDFs and account numbers out of his Drive.</p>
       <button class="action" id="sheetsOff" hidden>DISCONNECT</button>
     </section>
 

@@ -13,7 +13,7 @@
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 11;                                 // shown on the relay's own page, to see that an update arrived
+const VERSION = 12;                                 // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -347,9 +347,9 @@ async function noteRoutes(request, env, path, body, nonce){
 }
 
 // ---------- Google Sheets, in JARVIS's own Google account ----------
-// Google's narrowest permission: only files made here can be seen or changed. Assistants must use Google's Workspace servers
-// (sheetsmcp, drivemcp), and only the tools below are passed on: no sharing, no comments, no downloads, nothing in other people's files.
-const G_SCOPE = 'https://www.googleapis.com/auth/drive.file', G_VERSION = '2026-07-28', SHEET = 'application/vnd.google-apps.spreadsheet', FOLDER = 'application/vnd.google-apps.folder';
+// Two permissions: read anything in that account's Drive, and change only the files made here. Google itself refuses a change to any
+// other file. Assistants must use Google's Workspace servers (sheetsmcp, drivemcp), and only the tools below are passed on: no sharing, no comments.
+const G_SCOPE = 'https://www.googleapis.com/auth/drive.file', G_READ = 'https://www.googleapis.com/auth/drive.readonly', G_VERSION = '2026-07-28', SHEET = 'application/vnd.google-apps.spreadsheet', FOLDER = 'application/vnd.google-apps.folder';
 const idOk = v => typeof v === 'string' && /^[\w-]{15,100}$/.test(v), rangeOk = v => typeof v === 'string' && v.length > 0 && v.length <= 200 && !/[\u0000-\u001f]/.test(v);
 // Formulas that fetch from, or send to, the internet are refused: a cell could otherwise carry your figures to a stranger's site.
 const cellOk = c => c === null || typeof c === 'boolean' || Number.isFinite(c) || typeof c === 'string' && c.length <= 5000 && !(/^\s*[=+@-]/.test(c) && /\b(IMPORT\w*|IMAGE|HYPERLINK|WEBSERVICE|QUERYAI|AI|GEMINI)\s*\(/i.test(c));
@@ -363,7 +363,9 @@ const G_TOOLS = {   // name: [server, check of the arguments]
   append_values: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.values), ['spreadsheetId', 'range', 'values']],
   update_formulas: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.formulas), ['spreadsheetId', 'range', 'formulas']],
   update_spreadsheet: ['sheets', a => idOk(a.spreadsheetId) && Array.isArray(a.requests) && a.requests.length === 1 && a.requests[0] && Object.keys(a.requests[0]).join() === 'addSheet' && a.requests[0].addSheet && Object.keys(a.requests[0].addSheet).join() === 'properties' && typeof a.requests[0].addSheet.properties?.title === 'string' && a.requests[0].addSheet.properties.title.length <= 100, ['spreadsheetId', 'requests']],
-  search_files: ['drive', a => [`mimeType = '${SHEET}'`, `mimeType = '${FOLDER}'`, "title contains 'JARVIS backup'"].includes(a.query) && (a.pageSize === undefined || a.pageSize > 0 && a.pageSize <= 100), ['query', 'pageSize', 'orderBy', 'excludeContentSnippets']],
+  search_files: ['drive', a => ([`mimeType = '${SHEET}'`, `mimeType = '${FOLDER}'`, "title contains 'JARVIS backup'"].includes(a.query) || typeof a.query === 'string' && a.query.length <= 700 && /^(title|fullText) contains '[^'\\\u0000-\u001f]{1,80}'( and (title|fullText) contains '[^'\\\u0000-\u001f]{1,80}'){0,7}$/.test(a.query)) && (a.pageSize === undefined || a.pageSize > 0 && a.pageSize <= 100), ['query', 'pageSize', 'orderBy', 'excludeContentSnippets']],
+  list_recent_files: ['drive', a => a.orderBy === undefined || ['recency', 'lastModified'].includes(a.orderBy), ['orderBy', 'pageSize', 'excludeContentSnippets']],
+  read_file_content: ['drive', a => idOk(a.fileId), ['fileId']],
   create_file: ['drive', a => typeof a.title === 'string' && a.title.trim() && a.title.length <= 100 && (a.parentId === undefined || idOk(a.parentId)) && (a.textContent === undefined ? [SHEET, FOLDER].includes(a.contentMimeType) && a.disableConversionToGoogleType === undefined
     : a.contentMimeType === 'text/plain' && a.disableConversionToGoogleType === true && /^JARVIS backup [\w -]{1,60}$/.test(a.title) && lockedUp(a.textContent)), ['title', 'contentMimeType', 'parentId', 'textContent', 'disableConversionToGoogleType']],
   download_file_content: ['drive', a => idOk(a.fileId), ['fileId']],
@@ -375,11 +377,11 @@ async function gLock(env, words){ const iv = crypto.getRandomValues(new Uint8Arr
 async function gOpen(env, box){ return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64url(box.iv) }, await gKey(env), unb64url(box.data))); }
 const gAsk = async (url, form) => { let res; try{ res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form), redirect: 'manual', signal: AbortSignal.timeout(15000) }); }catch(e){ refuse(502, 'The relay could not reach Google.'); } return { ok: res.ok, status: res.status, body: await res.json().catch(() => ({})) }; };
 async function googlePass(env){
-  const box = await getKept(env, 'google', null); if(!box) refuse(409, 'Google is not connected. Connect it in Settings, under Google Sheets.');
+  const box = await getKept(env, 'google', null); if(!box) refuse(409, 'Google is not connected. Connect it in Settings, under Google Drive and Sheets.');
   if(gPass && gPass.from === box.data && gPass.until > Date.now()) return gPass.token;
-  let refresh; try{ refresh = await gOpen(env, box); }catch(e){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google Sheets.'); }
+  let refresh; try{ refresh = await gOpen(env, box); }catch(e){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google Drive and Sheets.'); }
   const { ok, body } = await gAsk('https://oauth2.googleapis.com/token', { client_id: env.GOOGLE_ID.trim(), client_secret: env.GOOGLE_SECRET.trim(), refresh_token: refresh, grant_type: 'refresh_token' });
-  if(!ok && body.error === 'invalid_grant'){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google Sheets.'); }
+  if(!ok && body.error === 'invalid_grant'){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google Drive and Sheets.'); }
   if(!ok || !body.access_token) refuse(502, `Google would not let the relay in${/^[\w-]{1,40}$/.test(body.error || '') ? ` (${body.error})` : ''}.`);
   gPass = { token: body.access_token, until: Date.now() + Math.max(60, (body.expires_in || 3600) - 300) * 1000, from: box.data }; return gPass.token;
 }
@@ -404,7 +406,7 @@ async function googleDo(env, name, args, approve){
     const r = out && out.result, said = r && Array.isArray(r.content) ? r.content.filter(c => c && c.type === 'text').map(c => c.text).join('\n') : '';
     if(r && r.resultType === 'input_required') return { ask: r };
     if(r && !r.isError){ let data = r.structuredContent; if(data === undefined) try{ data = JSON.parse(said); }catch(e){ data = { text: said.slice(0, 2000) }; } return { data }; }
-    if(!r && res.status === 403) return { why: 'Google Sheets is not switched on in the Google project, or it needs connecting again.', status: 403 };
+    if(!r && res.status === 403) return { why: 'Google refused: he may not have permission for that file, the service may not be switched on in the Google project, or it needs connecting again.', status: 403 };
     return { why: String(r ? said : out && out.error && out.error.message || out && out.error && out.error.status || `error ${res.status}`).slice(0, 300), status: res.status, shape: !!(r || out && out.error) };
   };
   // Google's own pages can be read more than one way in places, so there are other wordings to fall back on. Each is only tried when the one before did nothing.
@@ -423,13 +425,13 @@ async function googleRoutes(request, env, path, body, nonce){
   if(!['/google', '/google/start', '/google/do', '/google/off'].includes(path)) return null;
   const ready = !!(env.GOOGLE_ID && env.GOOGLE_SECRET), json = o => Response.json(o, { headers: { 'cache-control': 'no-store' } });
   await setAside(env, nonce, 0); await briefTables(env);
-  if(request.method === 'GET' && path === '/google') return json({ ready, on: ready && !!await getKept(env, 'google', null) });
+  if(request.method === 'GET' && path === '/google'){ const box = ready ? await getKept(env, 'google', null) : null; return json({ ready, on: !!box, all: !!(box && box.all) }); }   // all: may read the whole Drive
   if(request.method !== 'POST' || path === '/google') refuse(404, 'The relay does not do that.');
   if(!ready) refuse(503, 'The relay is missing GOOGLE_ID or GOOGLE_SECRET. Add them in Cloudflare.');
   if(path === '/google/start'){
     const state = b64url(crypto.getRandomValues(new Uint8Array(24))), verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
     await keep(env, 'google-state', { state: await sha256(text(state)), box: await gLock(env, verifier), until: Date.now() + 600000 });
-    return json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({ client_id: env.GOOGLE_ID.trim(), redirect_uri: `${new URL(request.url).origin}/google/back`, response_type: 'code', scope: G_SCOPE, access_type: 'offline', prompt: 'consent', state, code_challenge: await sha256(text(verifier)), code_challenge_method: 'S256' })}` });
+    return json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({ client_id: env.GOOGLE_ID.trim(), redirect_uri: `${new URL(request.url).origin}/google/back`, response_type: 'code', scope: `${G_SCOPE} ${G_READ}`, access_type: 'offline', prompt: 'consent', state, code_challenge: await sha256(text(verifier)), code_challenge_method: 'S256' })}` });
   }
   if(path === '/google/off'){
     const box = await getKept(env, 'google', null); await keep(env, 'google', null); gPass = null;
@@ -450,6 +452,7 @@ async function googleRoutes(request, env, path, body, nonce){
     return json({ ask: { message: String(p.message || '').slice(0, 1500), options: values.slice(0, 8).map((v, i) => ({ value: String(v), name: String(names[i] || v).slice(0, 80) })), state: got.ask.requestState } });
   }
   if(got.why) return json({ error: got.why, status: got.status });
+  if(q.tool === 'read_file_content' && got.data && typeof got.data.fileContent === 'string' && got.data.fileContent.length > 400000) got.data = { ...got.data, fileContent: got.data.fileContent.slice(0, 400000), cut: true };
   return json({ data: plainValue(got.data) });
 }
 // Google sends your browser here after you say yes. It is only believed if this relay started it, within ten minutes, once.
@@ -458,16 +461,17 @@ async function googleBack(request, env){
     { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" } });
   try{
     const here = new URL(request.url), q = here.searchParams;
-    if(!env.DB || !env.GOOGLE_ID || !env.GOOGLE_SECRET || (q.get('state') || '').length !== 32) return page('Not connected', 'Start again from JARVIS, in Settings under Google Sheets.', 400);
+    if(!env.DB || !env.GOOGLE_ID || !env.GOOGLE_SECRET || (q.get('state') || '').length !== 32) return page('Not connected', 'Start again from JARVIS, in Settings under Google Drive and Sheets.', 400);
     const want = await getKept(env, 'google-state', null).catch(() => null);
-    if(!want || want.until < Date.now() || await sha256(text(q.get('state'))) !== want.state) return page('Not connected', 'That sign-in ran out or was not started by JARVIS. Start again from Settings, under Google Sheets.', 400);
+    if(!want || want.until < Date.now() || await sha256(text(q.get('state'))) !== want.state) return page('Not connected', 'That sign-in ran out or was not started by JARVIS. Start again from Settings, under Google Drive and Sheets.', 400);
     const once = await env.DB.prepare("DELETE FROM kept WHERE name = 'google-state' AND value = ?1").bind(JSON.stringify(want)).run(); if(!once.meta.changes) return page('Not connected', 'That sign-in was already used.', 400);
     if(!q.get('code')) return page('Not connected', 'Google was not given permission, so nothing has changed.');
     const { ok, body } = await gAsk('https://oauth2.googleapis.com/token', { client_id: env.GOOGLE_ID.trim(), client_secret: env.GOOGLE_SECRET.trim(), code: q.get('code'), code_verifier: await gOpen(env, want.box), redirect_uri: `${here.origin}/google/back`, grant_type: 'authorization_code' });
     if(!ok || !body.refresh_token) return page('Not connected', `Google did not accept the sign-in${/^[\w-]{1,40}$/.test(body.error || '') ? ` (${body.error})` : ''}. Check GOOGLE_ID and GOOGLE_SECRET in Cloudflare.`, 502);
-    if(String(body.scope || '').split(' ').filter(x => x && x !== G_SCOPE).length || !String(body.scope || '').includes(G_SCOPE)) return page('Not connected', 'The box for Drive files was not ticked, or more was allowed than JARVIS needs. Start again and allow just that one.', 400);
-    await keep(env, 'google', await gLock(env, body.refresh_token)); gPass = null;
-    return page('Connected, Sir.', 'Close this tab and go back to JARVIS.');
+    const given = String(body.scope || '').split(' ').filter(Boolean);
+    if(given.some(x => x !== G_SCOPE && x !== G_READ) || !given.includes(G_SCOPE)) return page('Not connected', 'The box for Drive files was not ticked, or more was allowed than JARVIS needs. Start again and tick just the two Drive boxes.', 400);
+    await keep(env, 'google', { ...await gLock(env, body.refresh_token), all: given.includes(G_READ) }); gPass = null;
+    return page('Connected, Sir.', given.includes(G_READ) ? 'Close this tab and go back to JARVIS.' : 'He can only see files he made himself, because the box for seeing all Drive files was not ticked. Close this tab and go back to JARVIS.');
   }catch(e){ return page('Not connected', 'Something went wrong. Start again from JARVIS.', 500); }
 }
 
