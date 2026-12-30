@@ -38,7 +38,7 @@ const keys = {
 };
 
 let testing = localStorage.getItem('jarvis_testing') === '1';   // testing: nothing goes to ElevenLabs, so no voice and no microphone
-const state = { finishAway: true, autoBackup: true, spread: true, keepHistory: true, musicHush: true, cheapSearch: true, autoSpeak: true, webLookup: true, showResponseText: true, busy: false, locked: true };
+const state = { autoResearch: false, finishAway: true, autoBackup: true, spread: true, keepHistory: true, musicHush: true, cheapSearch: true, autoSpeak: true, webLookup: true, showResponseText: true, busy: false, locked: true };
 
 const els = {
   caption: document.getElementById('caption'),
@@ -528,7 +528,7 @@ function lockNow(askFinger, aside){   // aside: JARVIS is in use in another tab,
   lastDraft = null; briefs = null; drawBriefs(); briefMsg('');
   addon = null; lastPageQuestion = ''; lastAsked = ''; offered = []; pendingTrust = null; unstick(); passGate = ''; drawAddon();
   fillSettings(); els.input.value = '';
-  cancelTurn(true); stopAllSearches(); leftOver = []; addWork = null; cutOff = null; awaited = null; heldOn = false; researchJobs = []; hereKept = null; trip = null; closeMap(); closeReport(); document.getElementById('researchList').replaceChildren(); dropList = []; clearTimeout(dropTimer); renderTop(); chatLog = []; pendingAsk = null; freshFrom = 0;
+  cancelTurn(true); stopAllSearches(); leftOver = []; addWork = null; cutOff = null; awaited = null; heldOn = false; researchJobs = []; researchLeft = 0; hereKept = null; trip = null; closeMap(); closeReport(); document.getElementById('researchList').replaceChildren(); dropList = []; clearTimeout(dropTimer); renderTop(); chatLog = []; pendingAsk = null; freshFrom = 0;
   cancelRecording(); stopSpeaking(); setCaption('Locked.', true); closeDrawer(); els.log.replaceChildren(); drawFinger(''); showLock(aside ? 'aside' : 'unlock', askFinger);
 }
 function afterUnlock(){
@@ -783,8 +783,9 @@ function renderChips(){
 
 // ---------- toggles ----------
 // These three are remembered on this device.
-const KEPT = { finishAway: 'jarvis_finish_away', autoBackup: 'jarvis_auto_backup', spread: 'jarvis_spread', keepHistory: 'jarvis_keep_history', musicHush: 'jarvis_hush', cheapSearch: 'jarvis_cheap', autoSpeak: 'jarvis_speak', webLookup: 'jarvis_web', showResponseText: 'jarvis_text' };
+const KEPT = { autoResearch: 'jarvis_auto_research', finishAway: 'jarvis_finish_away', autoBackup: 'jarvis_auto_backup', spread: 'jarvis_spread', keepHistory: 'jarvis_keep_history', musicHush: 'jarvis_hush', cheapSearch: 'jarvis_cheap', autoSpeak: 'jarvis_speak', webLookup: 'jarvis_web', showResponseText: 'jarvis_text' };
 for(const k in KEPT) if(localStorage.getItem(KEPT[k]) === '0') state[k] = false;
+state.autoResearch = localStorage.getItem(KEPT.autoResearch) === '1';   // off unless you turn it on
 const keepSwitch = k =>{ try{ localStorage.setItem(KEPT[k], state[k] ? '1' : '0'); }catch(e){} };
 els.webToggle.classList.toggle('on', state.webLookup);
 els.caption.classList.toggle('hidden-text', !state.showResponseText);
@@ -793,6 +794,7 @@ els.autoSpeakToggle.onclick = ()=>{ state.autoSpeak = !state.autoSpeak; els.auto
 els.hushToggle.classList.toggle('on', state.musicHush);
 els.hushToggle.onclick = ()=>{ state.musicHush = !state.musicHush; els.hushToggle.classList.toggle('on', state.musicHush); keepSwitch('musicHush'); };
 { const b = document.getElementById('autoBackupToggle'); b.classList.toggle('on', state.autoBackup); b.onclick = ()=>{ state.autoBackup = !state.autoBackup; b.classList.toggle('on', state.autoBackup); keepSwitch('autoBackup'); }; }
+{ const b = document.getElementById('autoResearchToggle'); b.classList.toggle('on', state.autoResearch); b.onclick = ()=>{ state.autoResearch = !state.autoResearch; b.classList.toggle('on', state.autoResearch); keepSwitch('autoResearch'); }; }
 { const b = document.getElementById('finishToggle'); b.classList.toggle('on', state.finishAway); b.onclick = ()=>{ state.finishAway = !state.finishAway; b.classList.toggle('on', state.finishAway); keepSwitch('finishAway'); }; }
 { const b = document.getElementById('spreadToggle'); b.classList.toggle('on', state.spread); b.onclick = ()=>{ state.spread = !state.spread; b.classList.toggle('on', state.spread); keepSwitch('spread'); }; }
 { const b = document.getElementById('pastToggle'); b.classList.toggle('on', state.keepHistory); b.onclick = ()=>{ state.keepHistory = !state.keepHistory; b.classList.toggle('on', state.keepHistory); keepSwitch('keepHistory'); }; }
@@ -885,6 +887,9 @@ const SEARCH_TOOL = {
     required: ['question', 'topic', 'depth', 'small_talk']
   }
 };
+const searchTool = ()=> !researchOn ? SEARCH_TOOL : { ...SEARCH_TOOL, input_schema: { ...SEARCH_TOOL.input_schema, properties: { ...SEARCH_TOOL.input_schema.properties,
+  depth: { type: 'string', enum: ['quick', 'full', 'report'], description: `${SEARCH_TOOL.input_schema.properties.depth.description} report: a big question that needs many sources weighed up, such as comparing several products or judging a decision.` },
+  personal: { type: 'boolean', description: 'true if the question says anything about the user or people they know: their money, holdings, health, home, work, plans or names.' } } } };
 const MAX_SEARCHES = 3;
 const SEARCH_LIMIT_MS = 90000;
 const HISTORY_KEEP = 24, HISTORY_LIMIT = 44;   // messages remembered (in memory only): at the limit, trim back to the first number.
@@ -3441,7 +3446,28 @@ const RESEARCH_TOOL = { name: 'research_overnight', description: 'Prepares a req
   topic: { type: 'string', description: 'A short title, two to six words.' },
   request: { type: 'string', description: 'The whole request, complete on its own, in under 1,500 characters: what to find out, what to compare, and what they want to be able to decide. Only what they asked for in words: nothing about who they are, their memories, contacts, holdings, notes or files.' }
 }, required: ['topic', 'request'] } };
-const researchRules = ()=> researchOn ? `\nOvernight research: when they ask for something to be researched overnight or in depth, call research_overnight and say one short line, such as "It's on your screen, Sir". You have not sent it: they tap Send.${researchJobs.some(j => j.file) ? ` Reports already in your Drive, for use_drive: ${researchJobs.filter(j => j.file).slice(0, 8).map(j => `"${plain(j.topic).replace(/["<>\n]/g, ' ').slice(0, 60)}"`).join(', ')}.` : ''}` : '';
+const researchRules = ()=> researchOn ? `\nOvernight research: when they ask for something to be researched overnight or in depth, call research_overnight and say one short line, such as "It's on your screen, Sir". You have not sent it: they tap Send. For a big question they want answered now, use search_web with depth report: they get a short answer, and the app itself offers or sends for the longer one, so don't mention it.${researchJobs.some(j => j.file) ? ` Reports already in your Drive, for use_drive: ${researchJobs.filter(j => j.file).slice(0, 8).map(j => `"${plain(j.topic).replace(/["<>\n]/g, ' ').slice(0, 60)}"`).join(', ')}.` : ''}` : '';
+// ----- big questions: one that would cost more than a few cents gets a short answer now, and the long one is offered to that scheduled task instead.
+const HAND_OVER = .05, SEARCH_USE = { quick: [1, 12000, 400], full: [3, 45000, 1200], report: [8, 200000, 3000] };   // searches, tokens read, tokens written: rough
+var researchLeft = 0;   // how many more may go today, as last heard from the relay
+function searchCost(depth){ const [n, read, write] = SEARCH_USE[depth] || SEARCH_USE.quick, p = CLAUDE_PRICE[state.cheapSearch ? SMALL_MODEL : model.claude] || CLAUDE_PRICE[model.claude] || [2, 0, 0, 10]; return n * .01 + (read * p[0] + write * p[3]) / 1e6; }
+const canHandOver = input => researchOn && researchLeft > 0 && !researchJobs.some(j => j.state === 'sent') && searchCost(input.depth) > HAND_OVER;
+function soundsPersonal(text){   // a second check, whatever Claude said about it: anything here waits for your tap
+  if(/\b(I|me|my|mine|myself|I'm|I've|we|our|us|user|user's)\b/.test(text) || /@|\b\d[\d\s().-]{6,}\d\b/.test(text)) return true; const words = ` ${plainWords(text)} `, has = v =>{ const w = plainWords(v); return w.length > 2 && words.includes(` ${w} `); };
+  if(contacts.some(c => has(c.name) || c.name.split(/\s+/).some(x => x.length > 2 && new RegExp(`(^|[^\\p{L}])${x.replace(/[^\p{L}\p{N}'-]/gu, '')}($|[^\\p{L}])`, 'u').test(text)))) return true; if(profiles.some(p => p.details.some(d => has(d.value)))) return true;
+  const kept = [...memories, ...discussions].map(m => typeof m === 'string' ? m : JSON.stringify(m)).join(' '), known = new Set(kept.match(/\d[\d,.]*\d/g) || []); return (text.match(/\d[\d,.]*\d/g) || []).some(n => known.has(n) && !/^(19|20)\d\d$/.test(n));
+}
+async function handOver(input){   // after the short answer
+  const topic = String(input.topic || 'your question'), request = { topic, request: String(input.question || '') }, lock = vaultKey;
+  if(state.autoResearch && input.personal !== true && !soundsPersonal(`${topic}. ${request.request}`)) try{ await sendResearch(plain(topic).slice(0, 80), plain(request.request).replace(/[*_`#]/g, '').trim().slice(0, 2000)); if(lock === vaultKey) sayAfter('the research', "I've sent it off for a proper report too, Sir. I'll tell you when it's in."); return; }catch(e){ if(lock !== vaultKey) return; log(`Research: ${e.message}`, 'warn'); if(!e.status) return; }
+  if(lock !== vaultKey) return; sayAfter('the research', 'I can have a proper report done in the background, Sir. The buttons are on your screen.');
+  const drop = ()=>{ notices = notices.filter(n => n.big !== input); renderTop(); }, add = (text, action, go)=>{ notice(text, action, ()=>{ drop(); go(); }, 300000); notices[notices.length - 1].big = input; };
+  add(topic.slice(0, 40), 'Full report', ()=> askForResearch(request)); add(`${topic.slice(0, 30)}, about ${Math.max(1, Math.round(searchCost('full') * 100))}¢`, 'Longer answer now', ()=>{ primeAudio(); startSearch({ ...input, depth: 'full' }, 'Digging in, Sir.'); });
+}
+async function sendResearch(topic, ask){
+  keepPrivate('research', JSON.stringify({ topic, ask })); const lock = vaultKey, got = await askResearch({ do: 'send', id: url64(crypto.getRandomValues(new Uint8Array(16))), topic, ask }); if(lock !== vaultKey) return got;
+  log(`Research started: ${topic}.`, 'ok'); if(got.url) notice('Research started', 'Watch it', ()=> window.open(got.url, '_blank', 'noopener'), 20000); checkResearch(true); return got;
+}
 const RESEARCH_STEPS = ()=> `You are a careful researcher. This task is started by my own assistant, JARVIS, when I tap Send. Each run has a routine-fire-payload block with four parts: JOB, CODE, TOPIC and REQUEST.
 
 Do this:
@@ -3464,8 +3490,8 @@ async function askForResearch(input){
   try{
     keepPrivate('research', JSON.stringify({ topic, ask }));
     if(await tapFirst({ abort, asked: true }, `Research this in Claude? It uses your plan. Only these words are sent.\n\n${topic}\n\n${ask}`, [{ value: 'yes', name: 'Send' }, { value: 'DENY', name: 'Don\'t send' }], 180000) !== 'yes'){ if(lock === vaultKey) notice('Research not sent', 'Show it again', ()=> askForResearch(input), 45000); return; }
-    sent = true; const got = await askResearch({ do: 'send', id: url64(crypto.getRandomValues(new Uint8Array(16))), topic, ask }); if(lock !== vaultKey) return;
-    log(`Research started: ${topic}.`, 'ok'); sayAfter('the research', got.unsure ? "I sent it, Sir, but Claude didn't confirm. I won't send it twice. We'll see if a report comes back." : "It's under way, Sir. I'll tell you when the report is in."); if(got.url) notice('Research started', 'Watch it', ()=> window.open(got.url, '_blank', 'noopener'), 20000); checkResearch(true);
+    sent = true; const got = await sendResearch(topic, ask); if(lock !== vaultKey) return;
+    sayAfter('the research', got.unsure ? "I sent it, Sir, but Claude didn't confirm. I won't send it twice. We'll see if a report comes back." : "It's under way, Sir. I'll tell you when the report is in.");
   }catch(e){ if(lock !== vaultKey) return; log(`Research: ${e.message}`, 'warn'); sayAfter('the research', e.kept ? 'That has wording from a private PDF in it, Sir, so I kept it here.' : sent && !e.status ? "I lost the line as it went, Sir, so I can't be sure. It's in Settings, under Overnight research, if it did." : `It didn't go, Sir. ${e.message}`); }
   finally{ askingResearch = false; clearInterval(stop); }
 }
@@ -3502,7 +3528,7 @@ async function openReport(j){   // shown as plain text, so nothing in it can run
   catch(e){ if(mine === reportNo && lock === vaultKey) p.textContent = e.message; }
 }
 function drawResearch(got){
-  const $ = id => document.getElementById(id), left = Math.max(0, got.limit - got.today); $('researchMsg').textContent = got.ready ? `Ready. Say "Jarvis, research this overnight", and what. ${left} left today.` : 'Not set up yet. The steps are below.';
+  const $ = id => document.getElementById(id), left = researchLeft = Math.max(0, got.limit - got.today); $('researchMsg').textContent = got.ready ? `Ready. Say "Jarvis, research this overnight", and what. ${left} left today.` : 'Not set up yet. The steps are below.';
   $('researchSteps').open = !got.ready; const said = { sent: 'Being researched', late: 'Later than expected', lost: 'Never came back', back: 'Ready, not in his Drive yet', saved: 'In his Drive', refused: 'Not sent' };
   $('researchList').replaceChildren(...researchJobs.slice(0, 15).map(j =>{
     const row = document.createElement('div'), b = document.createElement('b'), n = document.createElement('p'); row.style.cssText = 'border-top:1px solid var(--line, #2a2444);padding:12px 0;'; b.textContent = j.topic; n.className = 'note'; n.textContent = `${new Date(j.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}. ${said[j.state] || ''}${j.why ? `. ${j.why}` : ''}`; row.append(b, n);
@@ -4536,7 +4562,8 @@ document.getElementById('profileDelete').onclick = e =>{   // a second tap confi
   const { id, name } = editing; keepProfiles(profiles.filter(p => p.id !== id), `${name} deleted.`);
 };
 
-async function startSearch(input, alreadySaid, ready){   // ready: the answer the relay finished while he was closed
+async function startSearch(input, alreadySaid, ready, big){   // big: the whole question, when only a short answer is wanted now
+    // ready: the answer the relay finished while he was closed
   const question = String(input.question || '').slice(0, 1000).trim();
   const topic = String(input.topic || 'your question').slice(0, 40).trim();
   if(!question) return;
@@ -4611,6 +4638,7 @@ async function startSearch(input, alreadySaid, ready){   // ready: the answer th
   remember('assistant', t.text);
   log(`Search finished after ${((performance.now() - t.started) / 1000).toFixed(1)}s: ${topic}.`, 'ok');
   if(t.delivered) finishSearch(t);
+  if(big && !t.failed) handOver(big);
 }
 // Runs a few times a second while searches are active.
 function deliverNext(){
@@ -4716,7 +4744,7 @@ function talkRequest(text, follow){
     system: systemPrompt((state.webLookup ? TALK_RULES : '') + (addon ? PAGE_RULES : '') + APP_RULES + SETTINGS_RULES + (files.length ? FILES_RULES : '') + (sheetsOn ? SHEETS_RULES + DOCS_RULES + (calOn ? CAL_RULES : '') + (driveAll ? DRIVE_RULES : canLook() ? DRIVE_RULES.replace('every file in your own Google Drive, including files the user or someone else put there or shared with you', 'the files you made in your own Google Drive, such as research reports') : '') : '') + (mapsOn ? MAPS_RULES : '') + researchRules() + (spotify && spotify.refresh ? MUSIC_RULES : '') + (memoryOn ? MEMORY_RULES + DISCUSSION_RULES : '') + (styleOn ? STYLE_RULES : ''),
       liveState() + memoryPrompt() + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
     messages: [...chatLog, { role: 'user', content: text + (follow ? FOLLOW_NOTE : '') + (state.webLookup && Math.random() < REMARK_CHANCE ? REMARK_NOTE : '') }],
-    tools: [...(state.webLookup ? [SEARCH_TOOL] : []), ...(addon ? [PAGE_TOOL()] : []), DIRECTIONS_TOOL, APP_TOOL, CONTACT_TOOL, ...SETTINGS_TOOLS, ...(files.length ? [FILES_TOOL] : []), ...(files.some(f => f.notes) ? [NOTES_TOOL, PDF_TOOL] : []), ...(mapsOn ? [MAPS_TOOL] : []), ...(sheetsOn ? [SHEETS_TOOL, DOCS_TOOL, ...(calOn ? [CAL_TOOL] : []), ...(canLook() ? [DRIVE_TOOL] : [])] : []), ...(researchOn ? [RESEARCH_TOOL] : []), ...(spotify && spotify.refresh ? [MUSIC_TOOL] : []), ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
+    tools: [...(state.webLookup ? [searchTool()] : []), ...(addon ? [PAGE_TOOL()] : []), DIRECTIONS_TOOL, APP_TOOL, CONTACT_TOOL, ...SETTINGS_TOOLS, ...(files.length ? [FILES_TOOL] : []), ...(files.some(f => f.notes) ? [NOTES_TOOL, PDF_TOOL] : []), ...(mapsOn ? [MAPS_TOOL] : []), ...(sheetsOn ? [SHEETS_TOOL, DOCS_TOOL, ...(calOn ? [CAL_TOOL] : []), ...(canLook() ? [DRIVE_TOOL] : [])] : []), ...(researchOn ? [RESEARCH_TOOL] : []), ...(spotify && spotify.refresh ? [MUSIC_TOOL] : []), ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
   };
 }
 // A draft is an answer started while you are still holding the mic. Nothing is said, saved or searched
@@ -4872,7 +4900,7 @@ async function handleSend(hands){
   let saved = 0;
   const styleNotes = [];
   for(const c of calls){
-    if(c.name === 'search_web') startSearch(c.input, plain(final));
+    if(c.name === 'search_web'){ const big = canHandOver(c.input); startSearch({ ...c.input, depth: big ? 'quick' : c.input.depth === 'report' ? 'full' : c.input.depth }, plain(final), null, big ? c.input : null); }
     else if(c.name === 'use_page') runPage(c.input);
     else if(c.name === 'open_directions') openDirections(c.input);
     else if(c.name === 'hand_to_app') handToApp(c.input);

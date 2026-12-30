@@ -386,7 +386,9 @@
       <p class="note" id="researchMsg" aria-live="polite"></p>
       <div id="researchRead" hidden></div>
       <div id="researchList"></div>
-      <p class="note">A request goes only when you tap Send, and only the words on the screen are sent. It uses your Claude plan, not the paid API. Reports go into his Drive, in a folder named JARVIS research. Share that folder with your own Google account once to open them there too.</p>
+      <div class="toggle-row"><span>SEND BIG QUESTIONS WITHOUT ASKING</span><div class="switch" id="autoResearchToggle"></div></div>
+      <p class="note">When a lookup would cost more than about 5 cents, he gives a short answer and offers the long one as a report. With this on he sends it himself, but never one that seems to have something personal in it: that always waits for your tap.</p>
+      <p class="note">A request goes only when you tap Send, unless you turn on the switch above, and only its own words are sent. It uses your Claude plan, not the paid API. Reports go into his Drive, in a folder named JARVIS research. Share that folder with your own Google account once to open them there too.</p>
       <details id="researchSteps"><summary>Setting it up, about 20 minutes, once</summary>
         <p class="note">1. On GitHub, make a new private repository named jarvis-research, with a README. It stays empty; Claude only asks for one to start in.</p>
         <p class="note">2. At claude.ai/code/routines, make a new task named JARVIS research. Copy the instructions below into it.</p>
