@@ -449,9 +449,16 @@
       <p class="note" id="talkCount"></p>
       <div id="talkList"></div>
       <h3>BACKUP</h3>
-      <p class="note">One encrypted file with his memories, personality, your profiles and contacts.</p>
-      <button class="action" id="memoryBackup">BACK UP</button>
-      <button class="action" id="memoryRestore">RESTORE FROM BACKUP</button>
+      <p class="note">One file with his memories and personality, your profiles, contacts, routines, instructions and notes, locked with your passcode. PDFs are not in it, private or not, so keep your own copies.</p>
+      <div id="driveBox">
+        <p class="note" id="driveMsg"></p>
+        <div class="toggle-row" id="autoBackupRow"><span>BACK UP TO GOOGLE EACH DAY</span><div class="switch on" id="autoBackupToggle"></div></div>
+        <button class="action" id="driveBackup">BACK UP TO GOOGLE NOW</button>
+        <button class="action" id="driveRestore">RESTORE FROM GOOGLE</button>
+        <div id="driveList"></div>
+      </div>
+      <button class="action" id="memoryBackup">BACK UP TO THIS DEVICE</button>
+      <button class="action" id="memoryRestore">RESTORE FROM A FILE</button>
       <input type="file" id="memoryFile" accept=".json,application/json" hidden>
       <div id="restoreBox" hidden>
         <input id="restorePass" type="password" autocomplete="off" aria-label="Passcode used for this backup" placeholder="Passcode used for this backup" style="margin-top:8px;">

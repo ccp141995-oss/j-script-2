@@ -38,7 +38,7 @@ const keys = {
 };
 
 let testing = localStorage.getItem('jarvis_testing') === '1';   // testing: nothing goes to ElevenLabs, so no voice and no microphone
-const state = { spread: true, keepHistory: true, musicHush: true, cheapSearch: true, autoSpeak: true, webLookup: true, showResponseText: true, busy: false, locked: true };
+const state = { autoBackup: true, spread: true, keepHistory: true, musicHush: true, cheapSearch: true, autoSpeak: true, webLookup: true, showResponseText: true, busy: false, locked: true };
 
 const els = {
   caption: document.getElementById('caption'),
@@ -92,6 +92,7 @@ function openPage(name){
   if(name === 'web') drawRoutines();
   if(name === 'music') drawMusic();
   if(name === 'files') drawFiles();
+  if(name === 'memory'){ document.getElementById('driveList').replaceChildren(); drawBackup(); }
   if(name === 'sheets'){ drawSheets(); checkSheets(); }
   if(name === 'history'){ pastShown = 40; drawHistory(); }
   if(name === 'briefs') openBriefs();
@@ -133,11 +134,16 @@ async function sealed(contents, key, salt){
   const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(contents)));
   return JSON.stringify({ iterations: VAULT_ITERATIONS, salt: b64(salt), iv: b64(iv), data: b64(data) });
 }
+const through = async (bytes, stream)=> new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
+async function sealedSmall(contents, key, salt){   // zipped first: for backups, which hold your notes too
+  const iv = crypto.getRandomValues(new Uint8Array(12)), data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, await through(new TextEncoder().encode(JSON.stringify(contents)), new CompressionStream('gzip')));
+  return JSON.stringify({ iterations: VAULT_ITERATIONS, zip: 1, salt: b64(salt), iv: b64(iv), data: b64(data) });
+}
 async function unsealed(v, passcode){   // throws if the passcode is wrong or the data was altered
   const salt = unb64(v.salt);
   const key = await deriveKey(passcode, salt, v.iterations);
   const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv) }, key, unb64(v.data));
-  return { key, salt, contents: JSON.parse(new TextDecoder().decode(plain)) };
+  return { key, salt, contents: JSON.parse(new TextDecoder().decode(v.zip ? await through(plain, new DecompressionStream('gzip')) : plain)) };
 }
 // ---------- the relay ----------
 // With a relay set up (its address is in index.html), the API keys live there and never on this phone.
@@ -510,7 +516,7 @@ function afterUnlock(){
   syncAll();
   loadCosts(); loadHistory();
   setTimeout(()=>{ if(!state.locked) knowPrivate(); }, 1200);
-  sheetsOn = !!RELAY && localStorage.getItem(SHEETS_KEPT) === '1';
+  sheetsOn = !!RELAY && localStorage.getItem(SHEETS_KEPT) === '1'; setTimeout(autoBackUp, 45000);
 }
 lockUi.lockForm.onsubmit = async (e)=>{
   e.preventDefault();
@@ -585,7 +591,7 @@ lockUi.lockForgot.onclick = ()=>{
     return;
   }
   if(fingerAsk) fingerAsk.abort();
-  localStorage.removeItem(VAULT); localStorage.removeItem(FINGER); localStorage.removeItem(SPEND); localStorage.removeItem(COSTS); localStorage.removeItem(PAST); spendDays = {}; indexedDB.deleteDatabase('jarvis_files'); endSession(); phoneKey = null; sessionStore(s => s.delete('phone')).catch(()=>{});
+  localStorage.removeItem(VAULT); localStorage.removeItem(FINGER); localStorage.removeItem(SPEND); localStorage.removeItem(COSTS); localStorage.removeItem(PAST); localStorage.removeItem(BACKUP); spendDays = {}; indexedDB.deleteDatabase('jarvis_files'); endSession(); phoneKey = null; sessionStore(s => s.delete('phone')).catch(()=>{});
   if(window.caches){ caches.delete(ACK_CACHE); caches.delete(STOCK_CACHE); }
   showLock('create');
 };
@@ -741,7 +747,7 @@ function renderChips(){
 
 // ---------- toggles ----------
 // These three are remembered on this device.
-const KEPT = { spread: 'jarvis_spread', keepHistory: 'jarvis_keep_history', musicHush: 'jarvis_hush', cheapSearch: 'jarvis_cheap', autoSpeak: 'jarvis_speak', webLookup: 'jarvis_web', showResponseText: 'jarvis_text' };
+const KEPT = { autoBackup: 'jarvis_auto_backup', spread: 'jarvis_spread', keepHistory: 'jarvis_keep_history', musicHush: 'jarvis_hush', cheapSearch: 'jarvis_cheap', autoSpeak: 'jarvis_speak', webLookup: 'jarvis_web', showResponseText: 'jarvis_text' };
 for(const k in KEPT) if(localStorage.getItem(KEPT[k]) === '0') state[k] = false;
 const keepSwitch = k =>{ try{ localStorage.setItem(KEPT[k], state[k] ? '1' : '0'); }catch(e){} };
 els.webToggle.classList.toggle('on', state.webLookup);
@@ -750,6 +756,7 @@ els.autoSpeakToggle.classList.toggle('on', state.autoSpeak);
 els.autoSpeakToggle.onclick = ()=>{ state.autoSpeak = !state.autoSpeak; els.autoSpeakToggle.classList.toggle('on', state.autoSpeak); keepSwitch('autoSpeak'); };
 els.hushToggle.classList.toggle('on', state.musicHush);
 els.hushToggle.onclick = ()=>{ state.musicHush = !state.musicHush; els.hushToggle.classList.toggle('on', state.musicHush); keepSwitch('musicHush'); };
+{ const b = document.getElementById('autoBackupToggle'); b.classList.toggle('on', state.autoBackup); b.onclick = ()=>{ state.autoBackup = !state.autoBackup; b.classList.toggle('on', state.autoBackup); keepSwitch('autoBackup'); }; }
 { const b = document.getElementById('spreadToggle'); b.classList.toggle('on', state.spread); b.onclick = ()=>{ state.spread = !state.spread; b.classList.toggle('on', state.spread); keepSwitch('spread'); }; }
 { const b = document.getElementById('pastToggle'); b.classList.toggle('on', state.keepHistory); b.onclick = ()=>{ state.keepHistory = !state.keepHistory; b.classList.toggle('on', state.keepHistory); keepSwitch('keepHistory'); }; }
 els.cheapToggle.classList.toggle('on', state.cheapSearch);
@@ -1244,8 +1251,8 @@ function renderMemories(){
   draw();
 
   $('memoryBackup').onclick = async ()=>{
-    if(!memories.length && !discussions.length && !traits.length && !profiles.length && !contacts.length && !routines.length){ memoryMsg('There is nothing to back up yet.'); return; }
-    const file = new Blob([await sealed({ memories, discussions, traits, profiles, contacts, routines }, vaultKey, vaultSalt)], { type: 'application/json' });
+    const all = await backupContents(); if(!all){ memoryMsg('There is nothing to back up yet.'); return; }
+    const file = new Blob([await sealedSmall(all, vaultKey, vaultSalt)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(file);
     a.download = `jarvis-memory-${new Date().toLocaleDateString('en-CA')}.json`;
@@ -1255,16 +1262,26 @@ function renderMemories(){
   };
   let picked = null;
   $('memoryRestore').onclick = ()=> $('memoryFile').click();
+  const take = text =>{ picked = JSON.parse(text); if(!picked || !picked.salt || !picked.data || !(picked.iterations <= 5e6)){ picked = null; throw new Error('not'); } $('restoreBox').hidden = false; $('restorePass').focus(); };
+  $('driveRestore').onclick = async ()=>{
+    const t = driveJob(), list = $('driveList'); list.replaceChildren(); memoryMsg('Looking in his Google Drive…');
+    try{
+      const found = await askSheets(t, 'search_files', { query: "title contains 'JARVIS backup'", pageSize: 100, excludeContentSnippets: true }), all = (found.files || []).filter(f => f && f.id && !f.trashed && /^JARVIS backup \d{4}-\d\d-\d\d/.test(f.title)).sort((a, b)=> String(b.createdTime || b.title).localeCompare(String(a.createdTime || a.title))).slice(0, 12);
+      memoryMsg(all.length ? 'Which one?' : 'There are no backups there yet.');
+      list.replaceChildren(...all.map(f =>{ const b = document.createElement('button'), when = new Date(f.createdTime || ''); b.className = 'action'; b.textContent = `${isNaN(when) ? f.title.slice(14, 24) : when.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}${f.title.endsWith(backupTag()) ? ' (this device)' : ''}`;
+        b.onclick = async ()=>{ memoryMsg('Fetching it…'); try{ const got = await askSheets(driveJob(), 'download_file_content', { fileId: f.id }); if(state.locked) return; take(new TextDecoder().decode(unb64(String(got.content)))); list.replaceChildren(); memoryMsg('Type the passcode you had when it was made.'); }catch(e){ memoryMsg(e.message === 'not' ? 'That file is not a backup he made.' : `It could not be fetched: ${e.message}`); } }; return b; }));
+    }catch(e){ memoryMsg(e.message.slice(0, 200)); }
+  };
+  $('driveBackup').onclick = async ()=>{ const b = $('driveBackup'); b.disabled = true; memoryMsg('Backing up…'); try{ memoryMsg(await backUp(true) ? 'Backed up to his Google Drive.' : 'There is nothing to back up yet.'); }catch(e){ memoryMsg(`Not backed up: ${e.message}`.slice(0, 220)); } b.disabled = false; drawBackup(); };
   $('memoryFile').onchange = async e=>{
     const f = e.target.files[0]; e.target.value = '';
-    try{ if(!f || f.size > 1e6) throw 0; picked = JSON.parse(await f.text()); if(!picked.salt || !picked.data || !(picked.iterations <= 5e6)) throw 0; }
-    catch(err){ picked = null; memoryMsg('That is not a JARVIS memory backup.'); return; }
-    $('restoreBox').hidden = false; $('restorePass').focus(); memoryMsg('');
+    try{ if(!f || f.size > 8e6) throw 0; take(await f.text()); memoryMsg(''); }
+    catch(err){ picked = null; memoryMsg('That is not a JARVIS backup.'); }
   };
   $('restoreGo').onclick = async ()=>{
     if(!picked) return;
-    let found, talks, manner, people, book, saved;
-    try{ ({ memories: found, discussions: talks, traits: manner, profiles: people, contacts: book, routines: saved } = (await unsealed(picked, $('restorePass').value)).contents); }
+    let found, talks, manner, people, book, saved, notes, wishes;
+    try{ ({ memories: found, discussions: talks, traits: manner, profiles: people, contacts: book, routines: saved, notes, instructions: wishes } = (await unsealed(picked, $('restorePass').value)).contents); }
     catch(err){ memoryMsg(err.name === 'OperationError' ? 'Wrong passcode for this backup.' : 'That backup is damaged, so nothing was restored.'); return; }
     if(state.locked || !Array.isArray(found)) return;
     const have = new Set(memories.map(m => m.text.toLowerCase()));
@@ -1289,7 +1306,9 @@ function renderMemories(){
       .map(t => ({ id: ++traitId, area: t.area, text: t.text.slice(0, TRAIT_MAX), seen: Math.min(SEEN_MAX, Math.max(1, Math.floor(t.seen) || 1)), date: String(t.date || '').slice(0, 10), edited: !!t.edited }));
     await changeMemories(()=>{ memories = memories.concat(fresh); discussions = discussions.concat(freshTalks); traits = traits.concat(freshTraits); profiles = profiles.concat(freshPeople); contacts = contacts.concat(freshBook); routines = routines.concat(freshRoutines); }); drawProfiles(); drawContacts();
     picked = null; $('restorePass').value = ''; $('restoreBox').hidden = true;
-    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}${freshTalks.length ? ` and ${freshTalks.length} ${freshTalks.length === 1 ? 'discussion' : 'discussions'}` : ''}${freshTraits.length ? `, plus ${freshTraits.length} personality ${freshTraits.length === 1 ? 'trait' : 'traits'}` : ''}${freshPeople.length ? `, plus ${freshPeople.length} ${freshPeople.length === 1 ? 'profile' : 'profiles'}` : ''}${freshBook.length ? `, plus ${freshBook.length} ${freshBook.length === 1 ? 'contact' : 'contacts'}` : ''}${freshRoutines.length ? `, plus ${freshRoutines.length} ${freshRoutines.length === 1 ? 'routine' : 'routines'}` : ''}.`);
+    if(typeof wishes === 'string' && wishes.trim() && !keys.baseInstructions){ keys.baseInstructions = wishes.slice(0, 20000); await saveVault().catch(()=>{}); fillSettings(); }
+    const back = [], not = []; for(const n of (Array.isArray(notes) ? notes : []).slice(0, FILE_LIMIT)){ if(!n || typeof n.name !== 'string' || typeof n.text !== 'string' || !n.text.trim()) continue; const name = n.name.slice(0, 60), got = await addFile(new File([n.text], `${name}.md`), false, text => memoryMsg(`${name}: ${text}`)); if(state.locked) return; (got && got.ok ? back : not).push(name); }
+    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}${freshTalks.length ? ` and ${freshTalks.length} ${freshTalks.length === 1 ? 'discussion' : 'discussions'}` : ''}${freshTraits.length ? `, plus ${freshTraits.length} personality ${freshTraits.length === 1 ? 'trait' : 'traits'}` : ''}${freshPeople.length ? `, plus ${freshPeople.length} ${freshPeople.length === 1 ? 'profile' : 'profiles'}` : ''}${freshBook.length ? `, plus ${freshBook.length} ${freshBook.length === 1 ? 'contact' : 'contacts'}` : ''}${freshRoutines.length ? `, plus ${freshRoutines.length} ${freshRoutines.length === 1 ? 'routine' : 'routines'}` : ''}${back.length ? `, plus your notes: ${listed(back)}` : ''}.${not.length ? ` Not added: ${listed(not)}.` : ''}`);
   };
   const clear = $('memoryClear');
   let armed = null;
@@ -2631,6 +2650,7 @@ async function askSheets(t, tool, args){   // one step at Google, with any quest
     const res = await call('sheets', { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tool, args, ...(approve ? { approve } : {}) }), signal: t.abort.signal });
     if(!res.ok){ const why = (await res.text()).slice(0, 200); if(res.status === 409){ setSheets(false); } throw Object.assign(new Error(why), { plain: res.headers.get('x-jarvis-relay') === 'refused' }); }
     const got = await res.json(); if(got.data !== undefined) return got.data; if(got.error) throw new Error(got.error);
+    if(t.quiet) throw new Error('Google wants your OK first. Tap Back up to Google now');
     const choice = await tapFirst(t, got.ask.message || 'Google wants your OK for this change', got.ask.options); if(!choice || /^DENY/.test(choice)) throw Object.assign(new Error('not allowed'), { said: 'Left as it was, Sir.' });
     approve = { choice, state: got.ask.state };
   }
@@ -2677,10 +2697,11 @@ async function useSheets(input){
   searches.push(t); renderTop(); if(!deliverTimer) deliverTimer = setInterval(deliverNext, 150);
   const limit = setTimeout(()=> t.abort.abort(), 240000), undo = [], done = [];
   try{ t.text = await sheetJob(t, request, String(input.sheet || ''), undo, done, live); }
-  catch(e){ if(!live() && !undo.length) return; t.failed = true; log(`Sheets: ${e.message}`, 'warn'); t.text = e.said || (e.plain ? `Google Sheets: ${e.message}` : `I couldn't finish that in your sheets, Sir.${undo.length ? ' Part of it was done; tap Undo to put it back.' : ' Nothing was changed.'}`); }
+  catch(e){ if(!live() && !undo.length) return; t.failed = true; t.why = e.plain || e.said ? '' : e.message; log(`Sheets: ${e.message}`, 'warn'); t.text = e.said || (e.plain ? `Google Sheets: ${e.message}` : `I couldn't finish that in your sheets, Sir.${undo.length ? ' Part of it was done; tap Undo to put it back.' : ' Nothing was changed.'}`); }
   finally{ clearTimeout(limit); }
   if(undo.length) offerUndo(undo, done);
   if(!live()) return;
+  if(t.why && !done.length) t.text = `${t.text}\n\n(Google's own words: ${t.why.slice(0, 160)})`;   // so it can be put right
   t.done = true; renderTop(); remember('assistant', t.text); if(t.delivered){ showSearch(t, t.text); finishSearch(t); }
 }
 function offerUndo(undo, done){
@@ -2701,7 +2722,7 @@ async function sheetJob(t, request, named, undo, done, live){
       messages: [{ role: 'user', content: `Today is ${today}.\nThe job: ${request}\nSheet files there are: ${list.map(q => `"${q.name}"`).join(', ') || 'none yet'}.\n\nSo far:\n<steps-${k}>\n${steps.join('\n\n') || 'nothing yet'}\n</steps-${k}>` }] });
     const c = out.calls[0]; if(!c) return out.text;
     try{ steps.push(await sheetStep(t, c, find, shape, list, undo, done)); }
-    catch(e){ if(e.said || e.plain || t.abort.signal.aborted) throw e; steps.push(`${c.name} did not work: ${e.message}`); log(`Sheets, ${c.name}: ${e.message}`, 'warn'); }
+    catch(e){ if(e.said || e.plain || t.abort.signal.aborted) throw e; t.why = e.message; steps.push(`${c.name} did not work: ${e.message}`); log(`Sheets, ${c.name}: ${e.message}`, 'warn'); }
   }
   throw new Error('too many steps');
 }
@@ -2710,7 +2731,7 @@ async function sheetStep(t, c, find, shape, list, undo, done){
   if(c.name === 'make_sheet'){
     const name = String(q.name || '').replace(/\s+/g, ' ').trim().slice(0, 80); if(!name || !rows.length) return 'make_sheet needs a name and rows.'; if(find(name) && plainWords(find(name).name) === plainWords(name)) return `There is already a sheet called "${name}".`;
     t.status = `making ${name}`.slice(0, 40); renderTop();
-    let parentId; try{ const f = await askSheets(t, 'search_files', { query: "mimeType = 'application/vnd.google-apps.folder'", pageSize: 20 }); parentId = ((f.files || []).find(x => x.title === 'JARVIS' && !x.trashed) || await askSheets(t, 'create_file', { title: 'JARVIS', contentMimeType: 'application/vnd.google-apps.folder' })).id; }catch(e){ if(e.said || e.plain) throw e; log(`Sheets folder: ${e.message}`, 'warn'); }
+    let parentId; try{ parentId = await driveFolder(t, 'JARVIS'); }catch(e){ if(e.said || e.plain) throw e; log(`Sheets folder: ${e.message}`, 'warn'); }
     const made = await askSheets(t, 'create_file', { title: name, contentMimeType: 'application/vnd.google-apps.spreadsheet', ...(parentId ? { parentId } : {}) }); if(!made.id) throw new Error('Google did not say where the new sheet is');
     const s = { id: made.id, name, url: made.viewUrl || `https://docs.google.com/spreadsheets/d/${made.id}/edit` }; list.push(s); done.push(`Made ${name}`); undo.push(async x =>{ await askSheets(x, 'trash_file', { fileId: s.id }); });
     const tab = (await shape(s))[0].tab; await writeCells(t, s.id, tab, { c: 0, r: 0 }, rows);
@@ -2742,7 +2763,48 @@ async function sheetStep(t, c, find, shape, list, undo, done){
   }
   return 'There is no such tool.';
 }
-function setSheets(on){ sheetsOn = on; try{ if(on) localStorage.setItem(SHEETS_KEPT, '1'); else localStorage.removeItem(SHEETS_KEPT); }catch(e){} drawSheets(); }
+// ----- backups to his Drive: once a day if something changed. Scrambled here with your passcode before anything leaves, and a
+// private PDF is never part of it, nor is any other PDF: only his memory, your profiles, contacts, routines and instructions, and your notes.
+const BACKUP = 'jarvis_backup';
+let backingUp = null;
+const lastBackup = ()=>{ try{ return JSON.parse(localStorage.getItem(BACKUP)) || {}; }catch(e){ return {}; } };
+const noteBackup = o =>{ try{ localStorage.setItem(BACKUP, JSON.stringify({ ...lastBackup(), ...o })); }catch(e){} drawBackup(); };
+function backupTag(){ let v = lastBackup().tag; if(!/^[a-z0-9]{4}$/.test(v || '')){ v = [...crypto.getRandomValues(new Uint8Array(4))].map(n => 'abcdefghjkmnpqrstuvwxyz23456789'[n % 31]).join(''); try{ localStorage.setItem(BACKUP, JSON.stringify({ ...lastBackup(), tag: v })); }catch(e){} } return v; }
+async function backupContents(){
+  const notes = []; for(const f of files) if(f.notes === true && !f.local) notes.push({ name: f.name, text: writeNotes((await textsOf(f)).notes) });
+  const all = { memories, discussions, traits, profiles, contacts, routines, instructions: keys.baseInstructions || '', notes };
+  return Object.values(all).some(v => v.length) ? all : null;
+}
+const driveJob = ()=>{ const abort = new AbortController(); setTimeout(()=> abort.abort(), 90000); return { abort, status: '' }; };
+async function driveFolder(t, name){
+  const f = await askSheets(t, 'search_files', { query: "mimeType = 'application/vnd.google-apps.folder'", pageSize: 50 });
+  return ((f.files || []).find(x => x.title === name && !x.trashed) || await askSheets(t, 'create_file', { title: name, contentMimeType: 'application/vnd.google-apps.folder' })).id;
+}
+function backUp(now){ return backingUp = backingUp || backUpNow(now).finally(()=>{ backingUp = null; }); }
+async function backUpNow(now){   // now: you asked for it, so it may put a question to you
+  if(!sheetsOn) throw new Error('Google is not connected. See Settings, under Google Sheets');
+  const lock = vaultKey, salt = vaultSalt, gone = ()=>{ if(lock !== vaultKey || state.locked) throw new Error('JARVIS is locked'); }, all = await backupContents(); gone(); if(!all) return false;
+  const day = new Date().toLocaleDateString('en-CA'), print = url64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode((fileKey || '') + JSON.stringify(all)))).slice(0, 22);
+  if(!now && lastBackup().print === print){ noteBackup({ day, why: '' }); return true; }   // nothing new since the last one
+  const box = await sealedSmall(all, lock, salt); gone(); if(box.length > 6.4e6) throw new Error('your notes are too big for one backup. Use Back up to this device instead');
+  const t = { ...driveJob(), quiet: !now }, parentId = await driveFolder(t, 'JARVIS backups'); gone();
+  const made = await askSheets(t, 'create_file', { title: `JARVIS backup ${day} ${backupTag()}`, contentMimeType: 'text/plain', textContent: box, disableConversionToGoogleType: true, ...(parentId ? { parentId } : {}) }); if(!made || !made.id) throw new Error('Google did not confirm it');
+  // Read it back: a backup that can't be opened is worse than none.
+  const got = await askSheets(t, 'download_file_content', { fileId: made.id }); if(new TextDecoder().decode(unb64(String(got.content || ''))) !== box) throw new Error('what Google saved is not what was sent');
+  noteBackup({ day, at: Date.now(), print, why: '' }); log('Backed up to Google Drive, and checked.', 'ok'); return true;
+}
+async function autoBackUp(){
+  if(state.locked || !sheetsOn || !state.autoBackup || document.hidden || lastBackup().day === new Date().toLocaleDateString('en-CA') || Date.now() - (lastBackup().tried || 0) < 3 * 3600000) return;
+  try{ noteBackup({ tried: Date.now() }); await backUp(false); }catch(e){ if(!state.locked){ noteBackup({ why: e.message.slice(0, 160) }); log(`Backup: ${e.message}`, 'warn'); } }
+}
+setInterval(autoBackUp, 600000);
+function drawBackup(){
+  const b = lastBackup(), $ = id => document.getElementById(id), late = sheetsOn && b.at && Date.now() - b.at > 14 * 86400000 && b.why;
+  $('driveBox').hidden = !RELAY; for(const id of ['driveBackup', 'driveRestore', 'autoBackupRow']) $(id).hidden = !sheetsOn;
+  $('driveMsg').textContent = !sheetsOn ? 'Connect Google in Settings, under Google Sheets, and he can keep backups in his own Drive.' : `${b.at ? `Last backup from this device: ${new Date(b.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.` : 'No backup from this device yet.'}${b.why ? ` The last try failed: ${b.why}.` : ''}`;
+  if(late && !drawBackup.told){ drawBackup.told = true; notice('Backups have stopped working', 'See why', ()=> openDrawer('memory'), 20000); }
+}
+function setSheets(on){ sheetsOn = on; if(on) setTimeout(autoBackUp, 4000); try{ if(on) localStorage.setItem(SHEETS_KEPT, '1'); else localStorage.removeItem(SHEETS_KEPT); }catch(e){} drawSheets(); }
 function drawSheets(words){
   const $ = id => document.getElementById(id); $('sheetsOff').hidden = !sheetsOn; $('sheetsGo').hidden = sheetsOn || !RELAY; $('sheetsLink').hidden = true;
   $('sheetsMsg').textContent = words !== undefined ? words : sheetsOn ? "Connected to JARVIS's Google account." : RELAY ? 'Not connected.' : 'This needs the relay.';
@@ -3387,7 +3449,7 @@ function sayAfter(topic, text){   // something to add once he has finished what 
 const SETTINGS = [
   ['testing mode', 'testingToggle'],  ['speak replies', 'autoSpeakToggle'], ['hey jarvis', 'wakeToggle'], ['wake sensitivity', 'wakeLevel'], ['listen live', 'liveToggle'],
   ['bluetooth microphone', 'bluetoothPick'], ['voice', 'voiceSelect'], ['voice delivery', 'voiceDelivery'], ['voice model', 'voiceModel'], ['speech model', 'speechModel'],
-  ['show response text', 'textVisToggle'], ['keep screen on', 'awakeToggle'], ['claude model', 'claudeModel'], ['web lookup', 'webToggle'], ['cheaper lookups', 'cheapToggle'], ['pause music when called', 'hushToggle'], ['keep chat history', 'pastToggle'], ['use other monitors', 'spreadToggle'],
+  ['show response text', 'textVisToggle'], ['keep screen on', 'awakeToggle'], ['claude model', 'claudeModel'], ['web lookup', 'webToggle'], ['cheaper lookups', 'cheapToggle'], ['pause music when called', 'hushToggle'], ['keep chat history', 'pastToggle'], ['use other monitors', 'spreadToggle'], ['automatic backups', 'autoBackupToggle'],
   ['remember across chats', 'memoryToggle'], ['learn my style', 'styleToggle']
 ].map(([name, id])=> ({ name, id }));
 const PAGES = ['menu', 'history', 'files', 'sheets', 'music', 'briefs', 'profiles', 'contacts', 'web', 'voice', 'memory', 'personality', 'display', 'security', 'activity'];

@@ -13,7 +13,7 @@
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 10;                                 // shown on the relay's own page, to see that an update arrived
+const VERSION = 11;                                 // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -354,6 +354,8 @@ const idOk = v => typeof v === 'string' && /^[\w-]{15,100}$/.test(v), rangeOk = 
 // Formulas that fetch from, or send to, the internet are refused: a cell could otherwise carry your figures to a stranger's site.
 const cellOk = c => c === null || typeof c === 'boolean' || Number.isFinite(c) || typeof c === 'string' && c.length <= 5000 && !(/^\s*[=+@-]/.test(c) && /\b(IMPORT\w*|IMAGE|HYPERLINK|WEBSERVICE|QUERYAI|AI|GEMINI)\s*\(/i.test(c));
 const rowsOk = v => Array.isArray(v) && v.length > 0 && v.length <= 500 && v.every(row => Array.isArray(row) && row.length <= 60 && row.every(cellOk));
+// A backup is passed on only if it is scrambled: four fields, nothing but numbers and base64 in them.
+const lockedUp = v => typeof v === 'string' && v.length < 6.5e6 && /^\{"iterations":\d{6,7},"zip":1,"salt":"[\w+/=]{16,64}","iv":"[\w+/=]{16}","data":"[\w+/=]+"\}$/.test(v);
 const G_TOOLS = {   // name: [server, check of the arguments]
   get_values: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range), ['spreadsheetId', 'range']],
   get_spreadsheet: ['sheets', a => idOk(a.spreadsheetId) && (a.ranges === undefined || Array.isArray(a.ranges) && a.ranges.length <= 5 && a.ranges.every(rangeOk)) && Array.isArray(a.fields) && a.fields.length <= 8 && a.fields.every(f => typeof f === 'string' && /^[\w.]{1,120}$/.test(f)), ['spreadsheetId', 'ranges', 'fields', 'includeGridData']],
@@ -361,8 +363,10 @@ const G_TOOLS = {   // name: [server, check of the arguments]
   append_values: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.values), ['spreadsheetId', 'range', 'values']],
   update_formulas: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.formulas), ['spreadsheetId', 'range', 'formulas']],
   update_spreadsheet: ['sheets', a => idOk(a.spreadsheetId) && Array.isArray(a.requests) && a.requests.length === 1 && a.requests[0] && Object.keys(a.requests[0]).join() === 'addSheet' && a.requests[0].addSheet && Object.keys(a.requests[0].addSheet).join() === 'properties' && typeof a.requests[0].addSheet.properties?.title === 'string' && a.requests[0].addSheet.properties.title.length <= 100, ['spreadsheetId', 'requests']],
-  search_files: ['drive', a => [SHEET, FOLDER].some(t => a.query === `mimeType = '${t}'`) && (a.pageSize === undefined || a.pageSize > 0 && a.pageSize <= 100), ['query', 'pageSize', 'orderBy', 'excludeContentSnippets']],
-  create_file: ['drive', a => typeof a.title === 'string' && a.title.trim() && a.title.length <= 100 && [SHEET, FOLDER].includes(a.contentMimeType) && (a.parentId === undefined || idOk(a.parentId)), ['title', 'contentMimeType', 'parentId']],
+  search_files: ['drive', a => [`mimeType = '${SHEET}'`, `mimeType = '${FOLDER}'`, "title contains 'JARVIS backup'"].includes(a.query) && (a.pageSize === undefined || a.pageSize > 0 && a.pageSize <= 100), ['query', 'pageSize', 'orderBy', 'excludeContentSnippets']],
+  create_file: ['drive', a => typeof a.title === 'string' && a.title.trim() && a.title.length <= 100 && (a.parentId === undefined || idOk(a.parentId)) && (a.textContent === undefined ? [SHEET, FOLDER].includes(a.contentMimeType) && a.disableConversionToGoogleType === undefined
+    : a.contentMimeType === 'text/plain' && a.disableConversionToGoogleType === true && /^JARVIS backup [\w -]{1,60}$/.test(a.title) && lockedUp(a.textContent)), ['title', 'contentMimeType', 'parentId', 'textContent', 'disableConversionToGoogleType']],
+  download_file_content: ['drive', a => idOk(a.fileId), ['fileId']],
   trash_file: ['drive', a => idOk(a.fileId), ['fileId']]
 };
 let gPass = null;   // { token, until, from }: Google's hourly pass, kept only in this copy's memory
@@ -403,11 +407,16 @@ async function googleDo(env, name, args, approve){
     if(!r && res.status === 403) return { why: 'Google Sheets is not switched on in the Google project, or it needs connecting again.', status: 403 };
     return { why: String(r ? said : out && out.error && out.error.message || out && out.error && out.error.status || `error ${res.status}`).slice(0, 300), status: res.status, shape: !!(r || out && out.error) };
   };
-  const other = name === 'create_file' ? (({ contentMimeType, ...rest }) => ({ ...rest, mimeType: contentMimeType }))(args) : name === 'append_values' ? { ...args, values: args.values.map(row => ({ values: row.map(wordy) })) } : null;
-  if(approve && approve.state[0] === '~'){ approve = { ...approve, state: approve.state.slice(1) }; return send(other || args); }   // it was the other way that Google asked about
-  let got = await send(args);
-  // Two places where Google's own pages can be read two ways. A refused request changed nothing, so the other way is safe to try.
-  if(other && !approve && got.why && got.shape && /invalid|argument|unknown|schema|required|mime|field|parse|convert/i.test(got.why)){ got = await send(other); if(got.ask && typeof got.ask.requestState === 'string') got.ask.requestState = `~${got.ask.requestState}`; }
+  // Google's own pages can be read more than one way in places, so there are other wordings to fall back on. Each is only tried when the one before did nothing.
+  const { contentMimeType: kind, ...rest } = args, others = name === 'create_file' && args.textContent === undefined ? [{ ...rest, mimeType: kind }, ...(kind === SHEET ? [{ ...rest, contentMimeType: 'text/csv', textContent: ' ' }] : [])]
+    : name === 'append_values' ? [{ ...args, values: args.values.map(row => ({ values: row.map(wordy) })) }] : [];
+  if(approve && /^~\d/.test(approve.state)){ const n = Number(approve.state[1]); approve = { ...approve, state: approve.state.slice(2) }; return send(others[n] || args); }   // it was that wording Google asked about
+  const wrong = g => g.data && name === 'create_file' && args.textContent === undefined && g.data.mimeType && g.data.mimeType !== kind;   // it made something else
+  const again = g => wrong(g) || g.why && g.shape && !/denied|permission|quota|rate|disabled|not been used/i.test(g.why) && (name === 'create_file' || /invalid|argument|unknown|schema|required|field|parse|convert/i.test(g.why));
+  let got = await send(args), first = got.why;
+  if(!approve) for(let n = 0; n < others.length && again(got); n++){ got = await send(others[n]); if(got.ask && typeof got.ask.requestState === 'string') got.ask.requestState = `~${n}${got.ask.requestState}`; }
+  if(wrong(got)) return { why: 'Google made a different kind of file than it was asked for.', status: 502 };
+  if(got.why && first && first !== got.why) got.why = `${first} / ${got.why}`.slice(0, 400);
   return got;
 }
 async function googleRoutes(request, env, path, body, nonce){
@@ -429,7 +438,7 @@ async function googleRoutes(request, env, path, body, nonce){
   }
   let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){}
   const bad = () => refuse(400, 'The relay does not allow that request.');
-  if(!q || typeof q !== 'object' || !Object.hasOwn(G_TOOLS, q.tool) || !q.args || typeof q.args !== 'object' || Array.isArray(q.args) || body.byteLength > 1e6) bad();
+  if(!q || typeof q !== 'object' || !Object.hasOwn(G_TOOLS, q.tool) || !q.args || typeof q.args !== 'object' || Array.isArray(q.args) || body.byteLength > (q.tool === 'create_file' ? 7e6 : 1e6)) bad();
   const [, check, fields] = G_TOOLS[q.tool];
   if(Object.keys(q.args).some(k => !fields.includes(k)) || !check(q.args)) bad();
   if(q.approve !== undefined && !(q.approve && typeof q.approve.state === 'string' && q.approve.state.length < 100000 && /^[A-Z_]{3,40}$/.test(q.approve.choice))) bad();
