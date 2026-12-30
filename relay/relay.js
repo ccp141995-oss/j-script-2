@@ -2,8 +2,8 @@
 //
 // It holds the Anthropic and ElevenLabs keys so they never have to be on your phone. JARVIS sends a
 // signed request here; the relay checks it really came from your phone, adds the key and passes it on.
-// It stores no conversations and writes no logs. It keeps a running total of today's spending and, if you switch
-// them on, the last few news briefs.
+// It writes no logs. It keeps a running total of today's spending and, if you switch them on, the last few news briefs. An answer
+// is held, scrambled with a key only your phone keeps, until the phone says it arrived, in case JARVIS is closed first: a day at most.
 //
 // There are no secrets in this file. They go in Cloudflare, under Settings > Variables and Secrets:
 //   ANTHROPIC_KEY  (Secret)  your Anthropic API key
@@ -13,7 +13,7 @@
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 12;                                 // shown on the relay's own page, to see that an update arrived
+const VERSION = 15;                                 // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -54,7 +54,7 @@ async function checkPhone(request, path, body, { device, h, time, nonce }){
   let good = false;
   try{
     const key = await crypto.subtle.importKey('raw', unb64url(device[1]), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-    good = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, unb64url(h('sign')), text([request.method, path, time, nonce, await sha256(body)].join('\n')));
+    good = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, unb64url(h('sign')), text([request.method, path, time, nonce, await sha256(body), ...(h('keep') || h('keep-key') ? [h('keep'), h('keep-key')] : [])].join('\n')));
   }catch(e){}
   if(!good) refuse(403, 'The signature does not match this phone.');
   if(Math.abs(Date.now() / 1000 - Number(time)) > CLOCK_SLACK) refuse(401, 'Your phone\'s clock is off. Set it to automatic time.');
@@ -62,13 +62,15 @@ async function checkPhone(request, path, body, { device, h, time, nonce }){
 }
 
 // Marks the request as used and sets its cost aside, in one step, before anything is spent.
-async function setAside(env, nonce, amount){
+async function setAside(env, nonce, amount, job){   // job: an answer to hold for the phone, { id, dev }
   const day = today(), limit = limitOf(env);
   const go = () => env.DB.batch([
     env.DB.prepare('INSERT INTO used(nonce, at) VALUES(?1, ?2)').bind(nonce, Math.floor(Date.now() / 1000)),
     env.DB.prepare('INSERT INTO spend(day, usd) VALUES(?1, 0) ON CONFLICT(day) DO NOTHING').bind(day),
     env.DB.prepare('UPDATE spend SET usd = usd + ?2 WHERE day = ?1 AND (?2 = 0 OR usd + ?2 <= ?3)').bind(day, amount, limit),
-    env.DB.prepare('SELECT usd FROM spend WHERE day = ?1').bind(day)
+    env.DB.prepare('SELECT usd FROM spend WHERE day = ?1').bind(day),
+    ...(job ? [env.DB.prepare('DELETE FROM held WHERE at < ?1').bind(Date.now() - HELD_TIME),   // the same job can't be started twice, so it is never paid for twice
+      env.DB.prepare('INSERT INTO held(id, dev, at) SELECT ?1, ?2, ?3 WHERE EXISTS(SELECT 1 FROM held WHERE id = ?1) OR (SELECT COUNT(*) FROM held WHERE dev = ?2) < ?4').bind(job.id, job.dev, Date.now(), HELD_MAX)] : [])
   ]);
   let done;
   try{ done = await go(); }
@@ -76,15 +78,52 @@ async function setAside(env, nonce, amount){
     if(/no such table/i.test(e.message)){
       await env.DB.batch([
         env.DB.prepare('CREATE TABLE IF NOT EXISTS used(nonce TEXT PRIMARY KEY, at INTEGER) WITHOUT ROWID'),
-        env.DB.prepare('CREATE TABLE IF NOT EXISTS spend(day TEXT PRIMARY KEY, usd REAL) WITHOUT ROWID')
+        env.DB.prepare('CREATE TABLE IF NOT EXISTS spend(day TEXT PRIMARY KEY, usd REAL) WITHOUT ROWID'),
+        env.DB.prepare('CREATE TABLE IF NOT EXISTS held(id TEXT PRIMARY KEY, dev TEXT, at INTEGER, box TEXT) WITHOUT ROWID')
       ]);
       done = await go();
     }
     else if(/unique|constraint/i.test(e.message)) refuse(401, 'This request was already used once.');
     else refuse(503, 'The relay\'s database did not answer, so nothing was sent.');
   }
+  if(!done[2].meta.changes && job) await unhold(env, job);
   if(!done[2].meta.changes) refuse(429, `Today's spending limit of $${limit.toFixed(2)} is reached. Raise DAILY_LIMIT in Cloudflare, or wait until tomorrow.`);
-  return { day, usd: done[3].results[0].usd, limit };
+  return { day, usd: done[3].results[0].usd, limit, held: !!(job && done[5].meta.changes) };
+}
+// ---------- answers held for a phone that went away ----------
+// Cloudflare lets a request run on for about 30 seconds after the phone has gone. The answer is locked with a key the phone made up
+// for this one question; the relay uses it once and never stores it. Only the phone that asked can collect it.
+const HELD_TIME = 86400000, HELD_MAX = 10, HELD_BYTES = 700000;
+const unhold = (env, job) => env.DB.prepare('DELETE FROM held WHERE id = ?1 AND dev = ?2').bind(job.id, job.dev).run().catch(() => {});
+function jobIn(request, device){
+  const id = request.headers.get('x-jarvis-keep'), key = request.headers.get('x-jarvis-keep-key'); if(!id && !key) return null;
+  if(!/^[\w-]{22}$/.test(id || '') || !/^[\w-]{43}$/.test(key || '')) refuse(400, 'That was not a valid request.');
+  return { id, key, dev: device[2] };
+}
+// What the phone needs to read the answer: Claude's own events, without the web pages it was reading, which are most of the size.
+const keptEvents = all => all.split('\n').filter(l => l.startsWith('data:') && !/^data: ?\{"type":"(?:ping"|content_block_(?:start|delta)".{0,80}"(?:web_search_tool_result|citations_delta)")/.test(l)).join('\n');
+async function hold(env, job, parts){
+  const d = new TextDecoder(), words = keptEvents(parts.map(p => d.decode(p, { stream: true })).join('')); if(words.length > HELD_BYTES) return unhold(env, job);
+  const iv = crypto.getRandomValues(new Uint8Array(12)), key = await crypto.subtle.importKey('raw', unb64url(job.key), 'AES-GCM', false, ['encrypt']);
+  const box = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: text(job.id) }, key, text(words)));
+  let out = ''; for(let i = 0; i < box.length; i += 24576) out += btoa(String.fromCharCode(...box.subarray(i, i + 24576)));
+  await env.DB.prepare('UPDATE held SET box = ?3 WHERE id = ?1 AND dev = ?2').bind(job.id, job.dev, `${b64url(iv)}.${out}`).run();   // nothing is written if the phone let go of it meanwhile
+}
+async function heldRoutes(request, env, path, body, nonce, device){
+  if(path !== '/held' || request.method !== 'POST') return null;
+  let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){}
+  const ids = v => v === undefined ? [] : Array.isArray(v) && v.length <= 40 && v.every(x => typeof x === 'string' && /^[\w-]{22}$/.test(x)) ? v : refuse(400, 'That was not a valid request.');
+  if(!q || typeof q !== 'object') refuse(400, 'That was not a valid request.');
+  const get = ids(q.get).slice(0, 10), drop = ids(q.drop), dev = device[2], now = Date.now();
+  await setAside(env, nonce, 0);
+  const go = () => env.DB.batch([
+    env.DB.prepare('DELETE FROM held WHERE at < ?1').bind(now - HELD_TIME),
+    env.DB.prepare('DELETE FROM held WHERE dev = ?1 AND id IN (SELECT value FROM json_each(?2))').bind(dev, JSON.stringify(drop)),
+    ...(q.only === true ? [env.DB.prepare('DELETE FROM held WHERE dev = ?1 AND id NOT IN (SELECT value FROM json_each(?2))').bind(dev, JSON.stringify(get))] : []),   // only: the phone has just been opened, and wants no others
+    env.DB.prepare('SELECT id, at, box FROM held WHERE dev = ?1 AND id IN (SELECT value FROM json_each(?2))').bind(dev, JSON.stringify(get))
+  ]);
+  let done; try{ done = await go(); }catch(e){ if(!/no such table/i.test(e.message)) throw e; await env.DB.prepare('CREATE TABLE IF NOT EXISTS held(id TEXT PRIMARY KEY, dev TEXT, at INTEGER, box TEXT) WITHOUT ROWID').run(); done = await go(); }
+  return Response.json({ rows: done[done.length - 1].results.map(x => ({ id: x.id, age: now - x.at, box: x.box })) }, { headers: { 'cache-control': 'no-store' } });
 }
 const correct = (env, day, by) => by ? env.DB.prepare('UPDATE spend SET usd = MAX(0, usd + ?2) WHERE day = ?1').bind(day, by).run().catch(() => {}) : Promise.resolve();
 const tidy = env => env.DB.prepare('DELETE FROM used WHERE at < ?1').bind(Math.floor(Date.now() / 1000) - 3 * CLOCK_SLACK).run().catch(() => {});
@@ -421,6 +460,12 @@ async function googleDo(env, name, args, approve){
   if(got.why && first && first !== got.why) got.why = `${first} / ${got.why}`.slice(0, 400);
   return got;
 }
+function askedBy(got){   // Google's question, for the phone to show
+  const one = got.ask.inputRequests && got.ask.inputRequests.approval_choice, p = one && one.params, f = p && p.requestedSchema && p.requestedSchema.properties && p.requestedSchema.properties.approval_choice || {};
+  const values = f.enum || (f.oneOf || []).map(o => o.const), names = f.enumNames || (f.oneOf || []).map(o => o.title);
+  if(!values || !values.length || typeof got.ask.requestState !== 'string') refuse(502, 'Google asked something the relay does not understand, so nothing was changed.');
+  return { message: String(p.message || '').slice(0, 1500), options: values.slice(0, 8).map((v, i) => ({ value: String(v), name: String(names[i] || v).slice(0, 80) })), state: got.ask.requestState };
+}
 async function googleRoutes(request, env, path, body, nonce){
   if(!['/google', '/google/start', '/google/do', '/google/off'].includes(path)) return null;
   const ready = !!(env.GOOGLE_ID && env.GOOGLE_SECRET), json = o => Response.json(o, { headers: { 'cache-control': 'no-store' } });
@@ -445,12 +490,7 @@ async function googleRoutes(request, env, path, body, nonce){
   if(Object.keys(q.args).some(k => !fields.includes(k)) || !check(q.args)) bad();
   if(q.approve !== undefined && !(q.approve && typeof q.approve.state === 'string' && q.approve.state.length < 100000 && /^[A-Z_]{3,40}$/.test(q.approve.choice))) bad();
   const got = await googleDo(env, q.tool, q.args, q.approve);
-  if(got.ask){
-    const one = got.ask.inputRequests && got.ask.inputRequests.approval_choice, p = one && one.params, f = p && p.requestedSchema && p.requestedSchema.properties && p.requestedSchema.properties.approval_choice || {};
-    const values = f.enum || (f.oneOf || []).map(o => o.const), names = f.enumNames || (f.oneOf || []).map(o => o.title);
-    if(!values || !values.length || typeof got.ask.requestState !== 'string') refuse(502, 'Google asked something the relay does not understand, so nothing was changed.');
-    return json({ ask: { message: String(p.message || '').slice(0, 1500), options: values.slice(0, 8).map((v, i) => ({ value: String(v), name: String(names[i] || v).slice(0, 80) })), state: got.ask.requestState } });
-  }
+  if(got.ask) return json({ ask: askedBy(got) });
   if(got.why) return json({ error: got.why, status: got.status });
   if(q.tool === 'read_file_content' && got.data && typeof got.data.fileContent === 'string' && got.data.fileContent.length > 400000) got.data = { ...got.data, fileContent: got.data.fileContent.slice(0, 400000), cut: true };
   return json({ data: plainValue(got.data) });
@@ -475,6 +515,181 @@ async function googleBack(request, env){
   }catch(e){ return page('Not connected', 'Something went wrong. Start again from JARVIS.', 500); }
 }
 
+// ---------- overnight research, done by your own Claude scheduled task ----------
+// The phone sends a request you tapped Send on. The relay starts the one task RESEARCH_URL names; its token can start that task and do nothing
+// else. The task hands its report in at /report with a code made for that one job: it works once, for half a day, and can only hand in, never read.
+// The report goes into JARVIS's Drive. Until it is there it is kept here, scrambled, for a week at most.
+const R_WAIT = 6 * 3600000, R_CODE = 12 * 3600000, R_KEEP = 7 * 86400000, R_LIST = 45 * 86400000, R_BYTES = 150000, DOC = 'application/vnd.google-apps.document';
+const researchReady = env => /^https:\/\/api\.anthropic\.com\/v1\/claude_code\/routines\/trig_[\w-]{5,80}\/fire$/.test(String(env.RESEARCH_URL || '').trim()) && /^[\w-]{20,400}$/.test(String(env.RESEARCH_TOKEN || '').trim());
+const researchCap = env => { const n = Number(env.RESEARCH_LIMIT); return env.RESEARCH_LIMIT && n >= 0 && n <= 5 ? Math.floor(n) : 2; };
+const rTable = env => env.DB.prepare('CREATE TABLE IF NOT EXISTS research(id TEXT PRIMARY KEY, day TEXT, at INTEGER, state TEXT, code TEXT, topic TEXT, report TEXT, busy INTEGER, info TEXT) WITHOUT ROWID').run();
+const rKey = async env => crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', text(`jarvis-research:${String(env.RESEARCH_TOKEN || '').trim()}`)), 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function rLock(env, id, words){
+  const iv = crypto.getRandomValues(new Uint8Array(12)), box = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: text(id) }, await rKey(env), text(words)));
+  let out = ''; for(let i = 0; i < box.length; i += 24576) out += btoa(String.fromCharCode(...box.subarray(i, i + 24576))); return `${b64url(iv)}.${out}`;
+}
+async function rOpen(env, id, box){ const [iv, data] = String(box).split('.'); return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64url(iv), additionalData: text(id) }, await rKey(env), Uint8Array.from(atob(data), c => c.charCodeAt(0)))); }
+// A report is plain writing. Pictures and web code are taken out, since opening the file could otherwise call on a stranger's site.
+const tidyReport = s => s.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/!\[([^\]\n]{0,300})\]\s?(?:\([^)\n]{0,2000}\)|\[[^\]\n]{0,300}\])/g, '$1').replace(/!\[/g, '[').replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(/<\/?[a-z][^<>\n]{0,2000}>/gi, m => /^<https?:\/\/[^\s<>]+>$/i.test(m) ? m : '').replace(/\n{4,}/g, '\n\n\n').trim();
+const setInfo = (env, id, state, info) => env.DB.prepare('UPDATE research SET state = ?2, info = ?3, busy = 0 WHERE id = ?1').bind(id, state, JSON.stringify(info)).run();
+async function saveReport(env, id, approve){   // into the Drive. One at a time, and it looks before it makes a second file. Returns Google's question, if it has one
+  const now = Date.now(), mine = await env.DB.prepare("UPDATE research SET busy = ?2 WHERE id = ?1 AND state = 'back' AND report IS NOT NULL AND busy < ?3").bind(id, now, now - 120000).run(); if(!mine.meta.changes) return null;
+  const row = await env.DB.prepare('SELECT * FROM research WHERE id = ?1').bind(id).first(), info = JSON.parse(row.info || '{}'); let why = '';
+  try{
+    if(!env.GOOGLE_ID || !env.GOOGLE_SECRET) throw new Error('Google is not set up');
+    await briefTables(env);
+    const topic = (await rOpen(env, id, row.topic)).replace(/[^\p{L}\p{N} .,&()%-]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Research', tag = id.slice(0, 6).replace(/[^a-z0-9]/gi, 'x'), title = `${topic} - research ${row.day} ${tag}`;
+    const ask = async (tool, args, ok) => { const got = await googleDo(env, tool, args, ok); if(got.ask) return got; if(got.why) throw Object.assign(new Error(got.why), { sure: got.status < 500 }); return got; };
+    let file = null; if(info.tried) file = ((await ask('search_files', { query: `title contains '${tag}'`, pageSize: 20 })).data.files || []).find(f => f && f.title === title && !f.trashed) || null;   // an earlier try may have worked after all
+    if(!file){
+      let folder = await getKept(env, 'research-folder', null);
+      if(!folder){ const made = await ask('create_file', { title: 'JARVIS research', contentMimeType: FOLDER }).catch(() => null); if(made && made.data && idOk(made.data.id)){ folder = made.data.id; await keep(env, 'research-folder', folder); } }
+      info.tried = true; await env.DB.prepare('UPDATE research SET info = ?2 WHERE id = ?1').bind(id, JSON.stringify(info)).run();
+      const words = await rOpen(env, id, row.report), make = kind => ({ title, contentMimeType: kind, textContent: words });
+      let got = null, fault = null;
+      for(const args of [{ ...make('text/markdown'), parentId: folder }, make('text/markdown'), make('text/plain')]){
+        if(args.parentId === null) continue;
+        try{ got = await ask('create_file', args, approve); break; }catch(e){ fault = e; if(!e.sure || /quota|storage|disabled|not been used/i.test(e.message)) break; if(args.parentId) await keep(env, 'research-folder', null); }   // only a clear no is worth another wording
+      }
+      if(got && got.ask){ await setInfo(env, id, 'back', { ...info, why: 'Google wants your OK first.', ask: true }); return got; }
+      if(!got) throw fault; file = got.data;
+    }
+    if(!file || !idOk(file.id)) throw new Error('Google did not say where the file is.');
+    const link = /^https:\/\/(docs|drive)\.google\.com\/[\w\-/?=&.#]{1,300}$/.test(file.viewUrl || '') ? file.viewUrl : '';
+    await env.DB.prepare("UPDATE research SET state = 'saved', report = NULL, busy = 0, info = ?2 WHERE id = ?1").bind(id, JSON.stringify({ url: info.url, file: { id: file.id, name: title, link } })).run(); return null;
+  }catch(e){ why = String(e.message || 'Google did not answer.').slice(0, 200); }
+  await setInfo(env, id, 'back', { ...info, why }); return null;
+}
+const rTidy = env => env.DB.batch([   // nothing waits for ever
+  env.DB.prepare("DELETE FROM research WHERE at < ?1 OR (state <> 'saved' AND at < ?2)").bind(Date.now() - R_LIST, Date.now() - R_KEEP),
+  env.DB.prepare("UPDATE research SET code = '', state = 'lost' WHERE state = 'sent' AND at < ?1").bind(Date.now() - R_CODE)
+]);
+async function researchTimer(env){
+  if(!env.DB || !researchReady(env)) return; try{ await rTidy(env); }catch(e){ return; }
+  const next = await env.DB.prepare("SELECT id, info FROM research WHERE state = 'back' ORDER BY at").all(), one = next.results.find(x => !JSON.parse(x.info || '{}').ask); if(one) await saveReport(env, one.id);
+}
+async function handIn(request, env, ctx){   // the only thing a stranger can reach here, and it needs that job's own code
+  const no = (status, words) => new Response(words, { status, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
+  const id = request.headers.get('x-job') || '', code = request.headers.get('x-code') || '';
+  if(request.method !== 'POST' || request.headers.get('origin') || !/^[\w-]{22}$/.test(id) || !/^[\w-]{43}$/.test(code)) return no(404, 'Nothing here.');
+  if(!env.DB || !researchReady(env)) return no(404, 'Nothing here.');
+  if(Number(request.headers.get('content-length')) > R_BYTES) return no(413, 'Too long. Shorten the report to under 100,000 characters and send it again.');
+  try{
+    const print = await sha256(text(code)), open = await env.DB.prepare("SELECT id FROM research WHERE id = ?1 AND code = ?2 AND state = 'sent' AND at > ?3").bind(id, print, Date.now() - R_CODE).first().catch(() => null);
+    if(!open) return no(404, 'Nothing here.');   // the same words whether the job, the code or the time was wrong
+    const parts = [], reader = request.body ? request.body.getReader() : null; let size = 0;
+    while(reader){ const { done, value } = await reader.read(); if(done) break; size += value.length; if(size > R_BYTES){ reader.cancel().catch(() => {}); return no(413, 'Too long. Shorten the report to under 100,000 characters and send it again.'); } parts.push(value); }
+    const all = new Uint8Array(size); let at = 0; for(const p of parts){ all.set(p, at); at += p.length; }
+    let words; try{ words = tidyReport(new TextDecoder('utf-8', { fatal: true }).decode(all)); }catch(e){ return no(400, 'Send the report as plain UTF-8 text.'); }
+    if(words.length < 40) return no(400, 'That report is empty. Send the text of it.');
+    const topic = await rOpen(env, id, (await env.DB.prepare('SELECT topic FROM research WHERE id = ?1').bind(id).first()).topic);
+    const box = await rLock(env, id, `# ${topic}\n\nResearched by Claude for JARVIS. Check any figure before relying on it.\n\n${words}`);
+    const took = await env.DB.prepare("UPDATE research SET state = 'back', code = '', report = ?3 WHERE id = ?1 AND code = ?2 AND state = 'sent'").bind(id, print, box).run();   // the code is spent here, so of two at once only one gets in
+    if(!took.meta.changes) return no(404, 'Nothing here.');
+  }catch(e){ return no(503, 'Not saved. Try once more in a minute.'); }
+  ctx.waitUntil(saveReport(env, id).catch(() => {}).then(() => tell(env, 'research')));
+  return no(200, 'Received. Thank you.');
+}
+async function researchRoutes(request, env, path, body, nonce){
+  if(path !== '/research') return null; if(request.method !== 'POST') refuse(404, 'The relay does not do that.');
+  let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){} const bad = () => refuse(400, 'That was not a valid request.'), json = o => Response.json(o, { headers: { 'cache-control': 'no-store' } });
+  if(!q || typeof q !== 'object' || !['list', 'send', 'text', 'save', 'forget'].includes(q.do) || q.do !== 'list' && !/^[\w-]{22}$/.test(q.id)) bad();
+  await setAside(env, nonce, 0); const ready = researchReady(env); await rTable(env); await rTidy(env);
+  const limit = researchCap(env), now = Date.now(), one = id => env.DB.prepare('SELECT * FROM research WHERE id = ?1').bind(id).first();
+  if(q.do === 'list'){
+    const { results } = await env.DB.prepare('SELECT id, day, at, state, topic, info FROM research ORDER BY at DESC LIMIT 30').all(), jobs = [];
+    for(const x of results){ let topic = 'Earlier research'; try{ topic = await rOpen(env, x.id, x.topic); }catch(e){} const i = JSON.parse(x.info || '{}'); jobs.push({ id: x.id, at: x.at, topic, state: x.state === 'sent' && now - x.at > R_WAIT ? 'late' : x.state, url: i.url || '', why: i.why || '', ask: !!i.ask, file: i.file || null }); }
+    return json({ ready, limit, today: results.filter(x => x.day === today() && x.state !== 'refused').length, jobs });
+  }
+  if(q.do === 'forget'){ await env.DB.prepare('DELETE FROM research WHERE id = ?1').bind(q.id).run(); return json({ ok: true }); }   // its code goes with it. A file already in the Drive stays there
+  if(q.do === 'text'){ const row = await one(q.id); if(!row || !row.report) return json({ text: null }); try{ return json({ text: await rOpen(env, q.id, row.report) }); }catch(e){ refuse(409, 'That report was locked with an older token, so it can\'t be opened. It is still in the Claude chat.'); } }
+  if(q.do === 'save'){
+    if(q.approve !== undefined && !(q.approve && typeof q.approve.state === 'string' && q.approve.state.length < 200000 && /^[A-Z_]{3,40}$/.test(q.approve.choice))) bad();
+    const got = await saveReport(env, q.id, q.approve), row = await one(q.id), i = JSON.parse(row && row.info || '{}');
+    return got ? json({ ask: askedBy(got) }) : json({ state: row ? row.state : 'gone', why: i.why || '', file: i.file || null });
+  }
+  if(!ready) refuse(503, 'Research is not set up yet. Add RESEARCH_URL and RESEARCH_TOKEN in Cloudflare.');
+  const topic = typeof q.topic === 'string' ? q.topic.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80) : '', ask = typeof q.ask === 'string' ? q.ask.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim() : ''; if(!topic || ask.length < 8 || ask.length > 2000) bad();
+  const code = b64url(crypto.getRandomValues(new Uint8Array(32)));   // written down before it is sent, and never sent twice: the start address has no protection against doubles
+  let put; try{ put = await env.DB.prepare(`INSERT INTO research(id, day, at, state, code, topic, busy, info) SELECT ?1, ?2, ?3, 'sent', ?4, ?5, 0, '{}'
+    WHERE (SELECT COUNT(*) FROM research WHERE day = ?2 AND state <> 'refused') < ?6 AND NOT EXISTS(SELECT 1 FROM research WHERE state = 'sent' AND at > ?7)`).bind(q.id, today(), now, await sha256(text(code)), await rLock(env, q.id, topic), limit, now - R_WAIT).run(); }
+  catch(e){ if(/unique|constraint/i.test(e.message)) refuse(409, 'That one was already sent.'); throw e; }
+  if(!put.meta.changes) refuse(429, await env.DB.prepare("SELECT 1 AS x FROM research WHERE state = 'sent' AND at > ?1").bind(now - R_WAIT).first() ? 'One is already being researched. Send the next when it is back.' : `That is all for today: ${limit} a day.`);
+  let res = null; const no = async why => { await setInfo(env, q.id, 'refused', { why }); await env.DB.prepare("UPDATE research SET code = '' WHERE id = ?1").bind(q.id).run(); refuse(502, why); };
+  try{ res = await fetch(String(env.RESEARCH_URL).trim(), { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(25000), headers: { authorization: `Bearer ${String(env.RESEARCH_TOKEN).trim()}`, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'experimental-cc-routine-2026-04-01', 'content-type': 'application/json' },
+    body: JSON.stringify({ text: `JOB: ${q.id}\nCODE: ${code}\nTOPIC: ${topic}\nREQUEST:\n${ask}` }) }); }catch(e){}
+  if(res && res.status >= 400 && res.status < 500) await no({ 400: 'Claude did not take it. The scheduled task may be paused.', 401: 'Claude did not accept RESEARCH_TOKEN. Make a new one and put it in Cloudflare.', 403: 'Your Claude plan does not allow this.', 404: 'That scheduled task was not found. Check RESEARCH_URL in Cloudflare.', 429: 'Your Claude plan is at its limit for now. Try again later.' }[res.status] || `Claude refused it (${res.status}).`);
+  if(!res || !res.ok) return json({ id: q.id, state: 'sent', url: '', unsure: true });   // it may have started, so it counts, and is not sent again
+  const url = ((await res.json().catch(() => ({}))) || {}).claude_code_session_url, link = /^https:\/\/claude\.ai\/code\/session_[\w-]{5,80}$/.test(url || '') ? url : '';
+  await env.DB.prepare("UPDATE research SET info = ?2 WHERE id = ?1 AND state = 'sent'").bind(q.id, JSON.stringify({ url: link })).run();
+  return json({ id: q.id, state: 'sent', url: link });
+}
+
+// ---------- telling you something, when JARVIS is closed ----------
+// Ordinary browser notifications, off until you turn them on for a device. Only the kind of news is sent ("research", "need"), scrambled for that
+// browser alone; the words are in the app. Never a question, a title or a name. The relay makes its own signing key and keeps it locked with a secret.
+const P_HOSTS = /^(?:[a-z0-9-]+\.)*(?:push\.services\.mozilla\.com|fcm\.googleapis\.com|notify\.windows\.com|push\.apple\.com)$/, P_DAY = 30;
+const P_KINDS = { research: { ttl: 12 * 3600, wait: true }, answer: { ttl: 3600 }, need: { ttl: 900 }, test: { ttl: 300 } };   // ttl: how long it is worth delivering. wait: not at night
+const pTables = env => env.DB.batch([env.DB.prepare('CREATE TABLE IF NOT EXISTS push(dev TEXT PRIMARY KEY, box TEXT, quiet INTEGER, day TEXT, n INTEGER, later TEXT, last INTEGER) WITHOUT ROWID'), env.DB.prepare('CREATE TABLE IF NOT EXISTS kept(name TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID')]);
+const pKey = async env => crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', text(`jarvis-push:${String(env.ANTHROPIC_KEY || '').trim()}`)), 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function pLock(env, o){ const iv = crypto.getRandomValues(new Uint8Array(12)); return `${b64url(iv)}.${b64url(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await pKey(env), text(JSON.stringify(o))))}`; }
+async function pOpen(env, box){ const [iv, data] = String(box).split('.'); return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64url(iv) }, await pKey(env), unb64url(data)))); }
+async function pushKeys(env, make){   // { pub, jwk }
+  const box = await getKept(env, 'push-sign', null); if(box) try{ return await pOpen(env, box); }catch(e){}   // locked with an older secret: start again
+  if(!make) return null;
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']), made = { pub: b64url(await crypto.subtle.exportKey('raw', pair.publicKey)), jwk: await crypto.subtle.exportKey('jwk', pair.privateKey) };
+  await env.DB.batch([env.DB.prepare('DELETE FROM push'), env.DB.prepare('INSERT INTO kept(name, value) VALUES(?1, ?2) ON CONFLICT(name) DO UPDATE SET value = ?2').bind('push-sign', JSON.stringify(await pLock(env, made)))]); return made;
+}
+const subOk = x => { try{ const at = new URL(x.endpoint); return typeof x.endpoint === 'string' && x.endpoint.length < 1200 && at.protocol === 'https:' && !at.port && !at.username && P_HOSTS.test(at.hostname) && /^B[\w-]{86}$/.test(x.p256dh) && /^[\w-]{22}$/.test(x.auth); }catch(e){ return false; } };
+async function scramble(sub, words){   // RFC 8291: only that browser can open it
+  const ua = unb64url(sub.p256dh), theirs = await crypto.subtle.importKey('raw', ua, { name: 'ECDH', namedCurve: 'P-256' }, false, []), mine = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']), as = new Uint8Array(await crypto.subtle.exportKey('raw', mine.publicKey));
+  const join = (...a) => { const out = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let at = 0; for(const x of a){ out.set(x, at); at += x.length; } return out; };
+  const hkdf = async (salt, key, info, n) => new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, await crypto.subtle.importKey('raw', key, 'HKDF', false, ['deriveBits']), n * 8));
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: theirs }, mine.privateKey, 256)), ikm = await hkdf(unb64url(sub.auth), shared, join(text('WebPush: info\0'), ua, as), 32), salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', await hkdf(salt, ikm, text('Content-Encoding: aes128gcm\0'), 16), 'AES-GCM', false, ['encrypt']), iv = await hkdf(salt, ikm, text('Content-Encoding: nonce\0'), 12);
+  return join(salt, new Uint8Array([0, 0, 16, 0, 65]), as, new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, join(text(words), new Uint8Array([2])))));
+}
+async function pushOne(env, row, kind){   // true if the push service took it
+  const about = P_KINDS[kind], now = Date.now(), day = today(), hour = Number(partsIn(new Date(now), TIME_ZONE).hour);
+  if(about.wait && row.quiet && (hour >= 22 || hour < 7)){ await env.DB.prepare('UPDATE push SET later = ?2 WHERE dev = ?1').bind(row.dev, kind).run(); return false; }
+  const took = await env.DB.prepare('UPDATE push SET n = CASE WHEN day = ?2 THEN n + 1 ELSE 1 END, day = ?2, last = ?3 WHERE dev = ?1 AND (day <> ?2 OR n < ?4)').bind(row.dev, day, now, P_DAY).run(); if(!took.meta.changes) return false;
+  let sub; const keys = await pushKeys(env); try{ sub = await pOpen(env, row.box); }catch(e){} const gone = () => env.DB.prepare('DELETE FROM push WHERE dev = ?1 AND box = ?2').bind(row.dev, row.box).run().then(() => false);
+  if(!keys || !sub || !subOk(sub)) return gone();
+  const head = b64url(text(JSON.stringify({ typ: 'JWT', alg: 'ES256' }))), claims = b64url(text(JSON.stringify({ aud: new URL(sub.endpoint).origin, exp: Math.floor(now / 1000) + 3600, sub: ORIGIN })));
+  const sign = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, await crypto.subtle.importKey('jwk', keys.jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']), text(`${head}.${claims}`));
+  let res; try{ res = await fetch(sub.endpoint, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000), body: await scramble(sub, JSON.stringify({ k: kind })), headers: { authorization: `vapid t=${head}.${claims}.${b64url(sign)}, k=${keys.pub}`, 'content-encoding': 'aes128gcm', 'content-type': 'application/octet-stream', ttl: String(about.ttl), urgency: 'high', topic: `jarvis-${kind}` } }); }catch(e){ return false; }
+  if([401, 403, 404, 410].includes(res.status)) return gone();   // that browser no longer wants them
+  return res.ok;
+}
+async function tell(env, kind, only){   // to every device that has them on, or just one. Never gets in the way of what it is about
+  try{
+    const mine = devicesOf(env).map(d => d[2]), { results } = await env.DB.prepare('SELECT * FROM push').all(); let sent = 0;
+    for(const row of results) if(mine.includes(row.dev) && (!only || row.dev === only) && await pushOne(env, row, kind)) sent++; return sent;
+  }catch(e){ return 0; }
+}
+async function pushTimer(env){   // what came at night goes out in the morning
+  const hour = Number(partsIn(new Date(), TIME_ZONE).hour); if(!env.DB || hour >= 22 || hour < 7) return;
+  let rows; try{ rows = (await env.DB.prepare("SELECT * FROM push WHERE later IS NOT NULL AND later <> ''").all()).results; }catch(e){ return; }
+  for(const row of rows){ await env.DB.prepare("UPDATE push SET later = '' WHERE dev = ?1").bind(row.dev).run(); if(devicesOf(env).some(d => d[2] === row.dev) && Object.hasOwn(P_KINDS, row.later)) await pushOne(env, row, row.later); }
+}
+async function pushRoutes(request, env, path, body, nonce, device){
+  if(path !== '/push') return null; if(request.method !== 'POST') refuse(404, 'The relay does not do that.');
+  let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){} const bad = () => refuse(400, 'That was not a valid request.'), dev = device[2], json = o => Response.json(o, { headers: { 'cache-control': 'no-store' } });
+  if(!q || typeof q !== 'object' || !['key', 'on', 'off', 'test', 'need'].includes(q.do)) bad();
+  await setAside(env, nonce, 0); await pTables(env); const row = () => env.DB.prepare('SELECT * FROM push WHERE dev = ?1').bind(dev).first();
+  if(q.do === 'key') return json({ key: (await pushKeys(env, true)).pub, on: !!await row() });
+  if(q.do === 'off'){ await env.DB.prepare('DELETE FROM push WHERE dev = ?1').bind(dev).run(); return json({ on: false }); }
+  if(q.do === 'on'){
+    if(!q.sub || !subOk(q.sub)) refuse(400, 'This browser\'s notification address is not one the relay knows.');
+    const keys = await pushKeys(env); if(!keys || q.key !== keys.pub) refuse(409, 'Turn notifications on again: the relay has a new key.');
+    await env.DB.prepare("INSERT INTO push(dev, box, quiet, day, n, later, last) VALUES(?1, ?2, ?3, '', 0, '', 0) ON CONFLICT(dev) DO UPDATE SET box = ?2, quiet = ?3").bind(dev, await pLock(env, { endpoint: q.sub.endpoint, p256dh: q.sub.p256dh, auth: q.sub.auth }), q.quiet === false ? 0 : 1).run(); return json({ on: true });
+  }
+  if(q.do === 'test'){ const x = await row(); if(!x) return json({ on: false }); const ok = await pushOne(env, x, 'test'); return json({ on: !!await row(), sent: ok }); }
+  // need: at most one every two minutes, whichever device asks
+  const free = await env.DB.prepare('INSERT INTO kept(name, value) VALUES(?1, ?2) ON CONFLICT(name) DO UPDATE SET value = ?2 WHERE CAST(value AS INTEGER) < ?3').bind('push-need', String(Date.now()), Date.now() - 120000).run();
+  return json({ sent: free.meta.changes ? await tell(env, 'need') : 0 });
+}
+
 async function relay(request, env, ctx, path){
   if(!env.DB) refuse(503, 'The relay has no database yet. Add a D1 database named DB in Cloudflare.');
   if(Number(request.headers.get('content-length')) > 8e6) refuse(413, 'That is too large.');
@@ -491,18 +706,24 @@ async function relay(request, env, ctx, path){
   if(brief) return brief;
   const notes = await noteRoutes(request, env, path, body, nonce);
   if(notes) return notes;
+  const held = await heldRoutes(request, env, path, body, nonce, phone.device);
+  if(held) return held;
+  const research = await researchRoutes(request, env, path, body, nonce);
+  if(research) return research;
+  const push = await pushRoutes(request, env, path, body, nonce, phone.device);
+  if(push) return push;
   const google = await googleRoutes(request, env, path, body, nonce);
   if(google) return google;
   const [, name, arg] = path.split('/'), route = ROUTES[`${request.method} /${name}`];
   if(!route || path.split('/').length > (name === 'speak' ? 3 : 2)) refuse(404, 'The relay does not do that.');
   if(!(name === 'claude' ? env.ANTHROPIC_KEY : env.ELEVEN_KEY)) refuse(503, `The relay is missing ${name === 'claude' ? 'ANTHROPIC_KEY' : 'ELEVEN_KEY'}. Add it in Cloudflare.`);
   const call = await route(env, body, arg || '', request);
-  const { day } = await setAside(env, nonce, call.cost);
+  const job = name === 'claude' ? jobIn(request, phone.device) : null, { day, held: keeping } = await setAside(env, nonce, call.cost, job);
 
-  let res;
-  try{ res = await fetch(call.url, { method: request.method, headers: call.headers, body: call.body, redirect: 'manual', signal: request.signal }); }
-  catch(e){ ctx.waitUntil(correct(env, day, -call.cost)); refuse(502, 'The relay could not reach the service.'); }
-  if(!res.ok) ctx.waitUntil(correct(env, day, -call.cost));   // refused calls cost nothing
+  let res; const quit = new AbortController();
+  try{ res = await fetch(call.url, { method: request.method, headers: call.headers, body: call.body, redirect: 'manual', signal: keeping ? quit.signal : request.signal }); }
+  catch(e){ if(keeping) ctx.waitUntil(unhold(env, job)); ctx.waitUntil(correct(env, day, -call.cost)); refuse(502, 'The relay could not reach the service.'); }
+  if(!res.ok){ ctx.waitUntil(correct(env, day, -call.cost)); if(keeping) ctx.waitUntil(unhold(env, job)); }   // refused calls cost nothing
   const headers = { 'content-type': res.headers.get('content-type') || 'application/octet-stream', 'cache-control': 'no-store' };
   if(!res.ok || !call.price || !res.body) return new Response(res.body, { status: res.status, headers });
 
@@ -517,6 +738,32 @@ async function relay(request, env, ctx, path){
     const real = end ? claudeCost(call.price, { ...start, ...Object.fromEntries(Object.entries(end).filter(([, v]) => v != null)) }) : null;
     (real === null ? Promise.resolve() : correct(env, day, real - call.cost)).then(finish);   // cut off early: keep the estimate
   };
+  if(keeping){   // read to the end whether or not the phone is still there
+    const all = []; let to = null, gone = false, over = false;
+    const stop = () => { if(!over){ over = true; settle(false); quit.abort(); } };
+    const watch = async () => {   // the phone has gone: carry on, unless it says to stop or time runs out
+      for(const wait of [600, 1500, 2500, 3000, 3000, 3000, 3000, 3000, 3000, 2900]){   // 25.5 seconds in all, safely inside Cloudflare's 30
+        await new Promise(r => setTimeout(r, wait)); if(over) return;
+        if(!await env.DB.prepare('SELECT 1 AS x FROM held WHERE id = ?1').bind(job.id).first().catch(() => ({ x: 1 }))){ stop(); return; }
+      }
+      if(!over){ stop(); await unhold(env, job); }
+    };
+    const left = () => { to = null; if(!gone && !over){ gone = true; ctx.waitUntil(watch()); } };
+    try{ request.signal.addEventListener('abort', left); }catch(e){}   // either sign that the phone has gone will do
+    const pump = (async () => {
+      try{
+        while(true){
+          const { done, value } = await reader.read(); if(over) return;
+          if(done) break;
+          all.push(value); head.length || head.push(value); if(to) try{ to.enqueue(value); }catch(e){ to = null; }
+        }
+        over = true; if(to) try{ to.close(); }catch(e){} head.push(...all.slice(1, 3)); tail.push(...all.slice(-12)); settle(true); await hold(env, job, all).catch(() => unhold(env, job));
+        if(!gone) await new Promise(r => setTimeout(r, 9000));   // a phone that is still there lets go of it within a second or two
+        if(await env.DB.prepare('SELECT 1 AS x FROM held WHERE id = ?1 AND box IS NOT NULL').bind(job.id).first().catch(() => null)) await tell(env, 'answer', job.dev);
+      }catch(e){ if(over) return; over = true; settle(false); await unhold(env, job); if(to) try{ to.error(e); }catch(x){} }
+    });
+    return new Response(new ReadableStream({ start(out){ to = out; ctx.waitUntil(pump()); }, cancel: left }, new ByteLengthQueuingStrategy({ highWaterMark: 1e6 })), { status: res.status, headers });
+  }
   return new Response(new ReadableStream({
     async pull(out){
       try{
@@ -533,20 +780,24 @@ async function relay(request, env, ctx, path){
 }
 
 export default {
-  scheduled(timer, env, ctx){ ctx.waitUntil(onTimer(timer.scheduledTime, env)); },
+  scheduled(timer, env, ctx){
+    if(timer.cron === '11 * * * *'){ if(env.DB) ctx.waitUntil(env.DB.prepare('DELETE FROM held WHERE at < ?1').bind(Date.now() - HELD_TIME).run().catch(() => {})); ctx.waitUntil(researchTimer(env).catch(() => {}).then(() => pushTimer(env)).catch(() => {})); return; }   // so nothing is held longer than a day, even if you never come back
+    ctx.waitUntil(onTimer(timer.scheduledTime, env));
+  },
   async fetch(request, env, ctx){
     const { pathname, search } = new URL(request.url), origin = request.headers.get('origin');
     const allowed = env.TEST_ORIGIN || ORIGIN;
     if(request.method === 'GET' && pathname === '/'){   // open the relay's address in a browser to see what is left to set up
       const line = (ok, what) => `${ok ? '[done]   ' : '[to do]  '}${what}`;
       return new Response([`JARVIS relay is running. Version ${VERSION}.`, '', line(env.ANTHROPIC_KEY, 'ANTHROPIC_KEY'), line(env.ELEVEN_KEY, 'ELEVEN_KEY'), line(env.DB, 'Database named DB'),
-        line(devicesOf(env).length, 'DEVICES (your phone\'s code)'), '', 'Only for Google Sheets:', line(env.GOOGLE_ID, 'GOOGLE_ID'), line(env.GOOGLE_SECRET, 'GOOGLE_SECRET')].join('\n'), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
+        line(devicesOf(env).length, 'DEVICES (your phone\'s code)'), '', 'Only for Google Sheets:', line(env.GOOGLE_ID, 'GOOGLE_ID'), line(env.GOOGLE_SECRET, 'GOOGLE_SECRET'), '', 'Only for overnight research:', line(researchReady(env), 'RESEARCH_URL and RESEARCH_TOKEN')].join('\n'), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
     }
     if(request.method === 'GET' && pathname === '/google/back') return googleBack(request, env);
+    if(pathname === '/report') return handIn(request, env, ctx);
     if(origin !== allowed) return new Response('Not for you.', { status: 403 });
     const cors = { 'access-control-allow-origin': allowed, vary: 'Origin' };
     if(request.method === 'OPTIONS') return new Response(null, { status: 204, headers: { ...cors, 'access-control-allow-methods': 'GET, POST', 'access-control-max-age': '7200',
-      'access-control-allow-headers': 'content-type, x-jarvis-secret, x-jarvis-time, x-jarvis-nonce, x-jarvis-sign, x-jarvis-seconds' } });
+      'access-control-allow-headers': 'content-type, x-jarvis-secret, x-jarvis-time, x-jarvis-nonce, x-jarvis-sign, x-jarvis-seconds, x-jarvis-keep, x-jarvis-keep-key' } });
     let res;
     try{ if(search) refuse(400, 'The relay does not do that.'); res = await relay(request, env, ctx, pathname); }
     catch(e){ res = new Response(e instanceof Refused ? e.message : 'The relay had a problem.', { status: e.status || 500, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-jarvis-relay': 'refused' } }); }

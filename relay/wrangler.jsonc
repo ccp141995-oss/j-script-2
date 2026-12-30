@@ -10,7 +10,8 @@
   "secrets": { "required": ["ANTHROPIC_KEY", "ELEVEN_KEY", "DEVICES"] },   // refuse to update if one is missing
   // When to look at making a news brief, in UTC. 12:50 is 6:50 am in Regina, ready for 7. The others are 4:20 pm in New York,
   // in winter and in summer; relay.js ignores the one that is wrong for the season. The later minute is a second try.
-  "triggers": { "crons": ["50,56 12 * * MON-FRI", "20,28 20,21 * * MON-FRI"] },
+  // The hourly one only clears out answers nobody came back for within a day.
+  "triggers": { "crons": ["50,56 12 * * MON-FRI", "20,28 20,21 * * MON-FRI", "11 * * * *"] },
   "d1_databases": [
     { "binding": "DB", "database_name": "jarvis-relay", "database_id": "5e9d39a9-849c-439d-9015-11b2dd2594e1" }
   ]

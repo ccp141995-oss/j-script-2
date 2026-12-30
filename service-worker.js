@@ -31,3 +31,30 @@ self.addEventListener('fetch', (e) => {
     }
   })());
 });
+
+// Notifications. The relay sends only which kind it is, scrambled for this browser; the words are here, and say nothing about what it concerns.
+const SAYS = {
+  research: 'Your research is ready, Sir.',
+  answer: 'Your answer is ready, Sir.',
+  need: 'I need you for a moment, Sir.',
+  test: 'Notifications are working, Sir.'
+};
+self.addEventListener('push', (e) => {
+  let kind = ''; try { kind = e.data.json().k; } catch (err) {}
+  if (!Object.prototype.hasOwnProperty.call(SAYS, kind)) kind = '';
+  e.waitUntil((async () => {
+    const open = (await self.clients.matchAll({ type: 'window' })).filter((c) => c.focused && c.visibilityState === 'visible');
+    open.forEach((c) => c.postMessage({ jarvis: 'push', kind }));
+    if (open.length && kind !== 'test') return;   // you are already looking at him
+    await self.registration.showNotification('JARVIS', { body: SAYS[kind] || 'I have something for you, Sir.', tag: `jarvis-${kind || 'news'}`, icon: './icon-192.png', badge: './icon-192.png', data: { kind } });
+  })());
+});
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil((async () => {
+    const kind = (e.notification.data || {}).kind || '', all = await self.clients.matchAll({ type: 'window' });
+    const main = all.find((c) => !/page\.html/.test(c.url));
+    if (main) { main.postMessage({ jarvis: 'tapped', kind }); try { await main.focus(); return; } catch (err) {} }
+    await self.clients.openWindow('./index.html');
+  })());
+});

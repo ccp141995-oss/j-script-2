@@ -294,6 +294,8 @@
       <button class="menu-row" data-open="web"><b>Websites</b><span>Trusted sites and web lookup</span></button>
       <button class="menu-row" data-open="files"><b>My files</b><span>Your notes and PDFs, for him to look things up in</span></button>
       <button class="menu-row" data-open="sheets"><b>Google Drive and Sheets</b><span>What he keeps, and can read, in his own account</span></button>
+      <button class="menu-row" data-open="research"><b>Overnight research</b><span>Bigger questions, done in Claude on your plan</span></button>
+      <button class="menu-row" data-open="notify"><b>Notifications</b><span>When he is finished, or needs you</span></button>
       <button class="menu-row" data-open="music"><b>Music</b><span>Spotify</span></button>
       <button class="menu-row" data-open="voice"><b>Voice</b><span>Listening, speaking and "Hey Jarvis"</span></button>
       <button class="menu-row" data-open="memory"><b>Memory</b><span>What he remembers, and backups</span></button>
@@ -309,6 +311,8 @@
       <input id="pastFind" type="text" maxlength="80" autocomplete="off">
       <div id="pastList"></div>
       <div class="toggle-row"><span>KEEP CHAT HISTORY</span><div class="switch on" id="pastToggle"></div></div>
+      <div class="toggle-row"><span>FINISH ANSWERS WHEN CLOSED</span><div class="switch on" id="finishToggle"></div></div>
+      <p class="note">If you close JARVIS while he is answering or looking something up, your relay finishes it, for up to half a minute, and he tells you when you are back. It is held locked with a key only this device keeps, and deleted once it arrives, or after a day. It needs chat history on.</p>
       <button class="action" id="pastClear">DELETE ALL HISTORY</button>
       <p class="note">The last 60 days are kept, encrypted on this device. Each device keeps its own. Looking back here is free. When he has been closed, he picks up your last conversation again if it was in the past week, and that part goes to Claude with your next question. Tap New chat to start clean. It is not part of the memory backup.</p>
     </section>
@@ -335,6 +339,36 @@
       <p class="note">He uses a Google account of his own, and can read every file in its Drive, including any that you share with it. He can only change files he made himself, each with an Undo. He can't share anything, and can't see your own Google account.</p>
       <p class="note">When you ask about a file or a sheet, the parts he reads go to Claude, so keep private PDFs and account numbers out of his Drive.</p>
       <button class="action" id="sheetsOff" hidden>DISCONNECT</button>
+    </section>
+
+    <section class="set-page" data-page="notify" data-title="Notifications" hidden>
+      <p class="note" id="pushMsg" aria-live="polite"></p>
+      <button class="action main" id="pushGo">TURN ON FOR THIS DEVICE</button>
+      <button class="action main" id="pushTest" hidden>SEND A TEST</button>
+      <div class="toggle-row" id="pushQuietRow" hidden><span>HOLD RESEARCH NEWS FROM 10 PM TO 7 AM</span><div class="switch on" id="pushQuiet"></div></div>
+      <p class="note">He tells you when research or an answer is ready, and when he is waiting for you: at a sign-in, a check that you are a person, or something only you may OK. The notification never says what it is about.</p>
+      <p class="note">When he needs you, go to the device he is working on, open the page, sign in or tap through it yourself, and tap Carry on. He never sees your password. Signing in on your phone does not sign in your computer.</p>
+      <p class="note">On a Samsung phone, add Firefox to Settings, Battery, Background usage limits, Never auto sleeping apps, or they may come late. They can't arrive after Force stop.</p>
+      <button class="action" id="pushOff" hidden>TURN OFF</button>
+    </section>
+
+    <section class="set-page" data-page="research" data-title="Overnight research" hidden>
+      <p class="note" id="researchMsg" aria-live="polite"></p>
+      <div id="researchRead" hidden></div>
+      <div id="researchList"></div>
+      <p class="note">A request goes only when you tap Send, and only the words on the screen are sent. It uses your Claude plan, not the paid API. Reports go into his Drive, in a folder named JARVIS research. Share that folder with your own Google account once to open them there too.</p>
+      <details id="researchSteps"><summary>Setting it up, about 20 minutes, once</summary>
+        <p class="note">1. On GitHub, make a new private repository named jarvis-research, with a README. It stays empty; Claude only asks for one to start in.</p>
+        <p class="note">2. At claude.ai/code/routines, make a new task named JARVIS research. Copy the instructions below into it.</p>
+        <button class="action" id="researchCopy">COPY THE INSTRUCTIONS</button>
+        <pre class="note" id="researchText" style="white-space:pre-wrap;overflow-wrap:anywhere;user-select:all;max-height:180px;overflow:auto;"></pre>
+        <p class="note">3. Pick the jarvis-research repository. Under Advanced settings, Connectors, remove every one.</p>
+        <p class="note">4. Under Cloud environment, make one for this. Set Network access to Limited, and put this in Allowed domains:</p>
+        <p class="note" id="researchHost" style="user-select:all;overflow-wrap:anywhere;"></p>
+        <p class="note">5. For the trigger, choose API and create it. Keep the page with the Fire URL and the token open: the token is shown once.</p>
+        <p class="note">6. In Cloudflare, open jarvis-relay, Settings, Variables and Secrets. Add two secrets: RESEARCH_URL, the Fire URL, and RESEARCH_TOKEN, the token. Never paste the token anywhere else, not even to Claude.</p>
+        <p class="note">7. Come back to this page. It should say Ready.</p>
+      </details>
     </section>
 
     <section class="set-page" data-page="music" data-title="Music" hidden>
