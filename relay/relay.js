@@ -9,10 +9,11 @@
 //   ANTHROPIC_KEY  (Secret)  your Anthropic API key
 //   ELEVEN_KEY     (Secret)  your ElevenLabs API key
 //   DEVICES        (Secret)  the code JARVIS shows you, one per phone; delete one to block that phone
+//   GOOGLE_ID, GOOGLE_SECRET  (Secrets)  only for Google Sheets: the app made in JARVIS's own Google account
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 9;                                  // shown on the relay's own page, to see that an update arrived
+const VERSION = 10;                                 // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -345,6 +346,122 @@ async function noteRoutes(request, env, path, body, nonce){
   return Response.json({ rev, rows: done[1].results.map(n => wrote && n.rev === rev ? { id: n.id, rev: n.rev } : n) }, { headers: { 'cache-control': 'no-store' } });   // your own come back without their text
 }
 
+// ---------- Google Sheets, in JARVIS's own Google account ----------
+// Google's narrowest permission: only files made here can be seen or changed. Assistants must use Google's Workspace servers
+// (sheetsmcp, drivemcp), and only the tools below are passed on: no sharing, no comments, no downloads, nothing in other people's files.
+const G_SCOPE = 'https://www.googleapis.com/auth/drive.file', G_VERSION = '2026-07-28', SHEET = 'application/vnd.google-apps.spreadsheet', FOLDER = 'application/vnd.google-apps.folder';
+const idOk = v => typeof v === 'string' && /^[\w-]{15,100}$/.test(v), rangeOk = v => typeof v === 'string' && v.length > 0 && v.length <= 200 && !/[\u0000-\u001f]/.test(v);
+// Formulas that fetch from, or send to, the internet are refused: a cell could otherwise carry your figures to a stranger's site.
+const cellOk = c => c === null || typeof c === 'boolean' || Number.isFinite(c) || typeof c === 'string' && c.length <= 5000 && !(/^\s*[=+@-]/.test(c) && /\b(IMPORT\w*|IMAGE|HYPERLINK|WEBSERVICE|QUERYAI|AI|GEMINI)\s*\(/i.test(c));
+const rowsOk = v => Array.isArray(v) && v.length > 0 && v.length <= 500 && v.every(row => Array.isArray(row) && row.length <= 60 && row.every(cellOk));
+const G_TOOLS = {   // name: [server, check of the arguments]
+  get_values: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range), ['spreadsheetId', 'range']],
+  get_spreadsheet: ['sheets', a => idOk(a.spreadsheetId) && (a.ranges === undefined || Array.isArray(a.ranges) && a.ranges.length <= 5 && a.ranges.every(rangeOk)) && Array.isArray(a.fields) && a.fields.length <= 8 && a.fields.every(f => typeof f === 'string' && /^[\w.]{1,120}$/.test(f)), ['spreadsheetId', 'ranges', 'fields', 'includeGridData']],
+  update_values: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.values), ['spreadsheetId', 'range', 'values']],
+  append_values: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.values), ['spreadsheetId', 'range', 'values']],
+  update_formulas: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.formulas), ['spreadsheetId', 'range', 'formulas']],
+  update_spreadsheet: ['sheets', a => idOk(a.spreadsheetId) && Array.isArray(a.requests) && a.requests.length === 1 && a.requests[0] && Object.keys(a.requests[0]).join() === 'addSheet' && a.requests[0].addSheet && Object.keys(a.requests[0].addSheet).join() === 'properties' && typeof a.requests[0].addSheet.properties?.title === 'string' && a.requests[0].addSheet.properties.title.length <= 100, ['spreadsheetId', 'requests']],
+  search_files: ['drive', a => [SHEET, FOLDER].some(t => a.query === `mimeType = '${t}'`) && (a.pageSize === undefined || a.pageSize > 0 && a.pageSize <= 100), ['query', 'pageSize', 'orderBy', 'excludeContentSnippets']],
+  create_file: ['drive', a => typeof a.title === 'string' && a.title.trim() && a.title.length <= 100 && [SHEET, FOLDER].includes(a.contentMimeType) && (a.parentId === undefined || idOk(a.parentId)), ['title', 'contentMimeType', 'parentId']],
+  trash_file: ['drive', a => idOk(a.fileId), ['fileId']]
+};
+let gPass = null;   // { token, until, from }: Google's hourly pass, kept only in this copy's memory
+const gKey = async env => crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', text(`jarvis-google:${env.GOOGLE_SECRET}`)), 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function gLock(env, words){ const iv = crypto.getRandomValues(new Uint8Array(12)); return { iv: b64url(iv), data: b64url(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await gKey(env), text(words))) }; }
+async function gOpen(env, box){ return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64url(box.iv) }, await gKey(env), unb64url(box.data))); }
+const gAsk = async (url, form) => { let res; try{ res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form), redirect: 'manual', signal: AbortSignal.timeout(15000) }); }catch(e){ refuse(502, 'The relay could not reach Google.'); } return { ok: res.ok, status: res.status, body: await res.json().catch(() => ({})) }; };
+async function googlePass(env){
+  const box = await getKept(env, 'google', null); if(!box) refuse(409, 'Google is not connected. Connect it in Settings, under Google Sheets.');
+  if(gPass && gPass.from === box.data && gPass.until > Date.now()) return gPass.token;
+  let refresh; try{ refresh = await gOpen(env, box); }catch(e){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google Sheets.'); }
+  const { ok, body } = await gAsk('https://oauth2.googleapis.com/token', { client_id: env.GOOGLE_ID.trim(), client_secret: env.GOOGLE_SECRET.trim(), refresh_token: refresh, grant_type: 'refresh_token' });
+  if(!ok && body.error === 'invalid_grant'){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google Sheets.'); }
+  if(!ok || !body.access_token) refuse(502, `Google would not let the relay in${/^[\w-]{1,40}$/.test(body.error || '') ? ` (${body.error})` : ''}.`);
+  gPass = { token: body.access_token, until: Date.now() + Math.max(60, (body.expires_in || 3600) - 300) * 1000, from: box.data }; return gPass.token;
+}
+const plainValue = v => {   // Google may write a cell as 5, or as { numberValue: 5 }
+  if(Array.isArray(v)) return v.map(plainValue); if(!v || typeof v !== 'object') return v; const k = Object.keys(v);
+  if(k.length === 1){ if(['numberValue', 'stringValue', 'boolValue'].includes(k[0])) return v[k[0]]; if(k[0] === 'nullValue') return null; if(k[0] === 'listValue') return plainValue(v.listValue.values || v.listValue); if(k[0] === 'structValue') return plainValue(v.structValue); if(k[0] === 'fields' && v.fields && typeof v.fields === 'object' && !Array.isArray(v.fields)) return plainValue(v.fields); }
+  return v;
+};
+const wordy = v => v === null ? { nullValue: null } : typeof v === 'number' ? { numberValue: v } : typeof v === 'boolean' ? { boolValue: v } : { stringValue: v };
+async function googleDo(env, name, args, approve){
+  const [server] = G_TOOLS[name];
+  const send = async (a, again) => {
+    const token = await googlePass(env); let res;
+    const params = { name, arguments: a, _meta: { 'io.modelcontextprotocol/protocolVersion': G_VERSION, 'io.modelcontextprotocol/clientInfo': { name: 'JARVIS', version: String(VERSION) }, 'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } } },
+      ...(approve ? { requestState: approve.state, inputResponses: { approval_choice: { action: 'accept', content: { approval_choice: approve.choice } } } } : {}) };
+    try{ res = await fetch(`https://${server}mcp.googleapis.com/mcp/v1`, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(30000), body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params }),
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': G_VERSION, 'mcp-method': 'tools/call', 'mcp-name': name } }); }
+    catch(e){ refuse(504, 'Google did not answer in time.'); }
+    if(res.status === 401 && !again){ gPass = null; return send(a, true); }
+    const raw = await res.text(); let out = null;
+    if((res.headers.get('content-type') || '').includes('event-stream')){ for(const line of raw.split('\n')) if(line.startsWith('data:')) try{ const m = JSON.parse(line.slice(5)); if(m && (m.result || m.error)) out = m; }catch(e){} } else try{ out = JSON.parse(raw); }catch(e){}
+    const r = out && out.result, said = r && Array.isArray(r.content) ? r.content.filter(c => c && c.type === 'text').map(c => c.text).join('\n') : '';
+    if(r && r.resultType === 'input_required') return { ask: r };
+    if(r && !r.isError){ let data = r.structuredContent; if(data === undefined) try{ data = JSON.parse(said); }catch(e){ data = { text: said.slice(0, 2000) }; } return { data }; }
+    if(!r && res.status === 403) return { why: 'Google Sheets is not switched on in the Google project, or it needs connecting again.', status: 403 };
+    return { why: String(r ? said : out && out.error && out.error.message || out && out.error && out.error.status || `error ${res.status}`).slice(0, 300), status: res.status, shape: !!(r || out && out.error) };
+  };
+  const other = name === 'create_file' ? (({ contentMimeType, ...rest }) => ({ ...rest, mimeType: contentMimeType }))(args) : name === 'append_values' ? { ...args, values: args.values.map(row => ({ values: row.map(wordy) })) } : null;
+  if(approve && approve.state[0] === '~'){ approve = { ...approve, state: approve.state.slice(1) }; return send(other || args); }   // it was the other way that Google asked about
+  let got = await send(args);
+  // Two places where Google's own pages can be read two ways. A refused request changed nothing, so the other way is safe to try.
+  if(other && !approve && got.why && got.shape && /invalid|argument|unknown|schema|required|mime|field|parse|convert/i.test(got.why)){ got = await send(other); if(got.ask && typeof got.ask.requestState === 'string') got.ask.requestState = `~${got.ask.requestState}`; }
+  return got;
+}
+async function googleRoutes(request, env, path, body, nonce){
+  if(!['/google', '/google/start', '/google/do', '/google/off'].includes(path)) return null;
+  const ready = !!(env.GOOGLE_ID && env.GOOGLE_SECRET), json = o => Response.json(o, { headers: { 'cache-control': 'no-store' } });
+  await setAside(env, nonce, 0); await briefTables(env);
+  if(request.method === 'GET' && path === '/google') return json({ ready, on: ready && !!await getKept(env, 'google', null) });
+  if(request.method !== 'POST' || path === '/google') refuse(404, 'The relay does not do that.');
+  if(!ready) refuse(503, 'The relay is missing GOOGLE_ID or GOOGLE_SECRET. Add them in Cloudflare.');
+  if(path === '/google/start'){
+    const state = b64url(crypto.getRandomValues(new Uint8Array(24))), verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+    await keep(env, 'google-state', { state: await sha256(text(state)), box: await gLock(env, verifier), until: Date.now() + 600000 });
+    return json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({ client_id: env.GOOGLE_ID.trim(), redirect_uri: `${new URL(request.url).origin}/google/back`, response_type: 'code', scope: G_SCOPE, access_type: 'offline', prompt: 'consent', state, code_challenge: await sha256(text(verifier)), code_challenge_method: 'S256' })}` });
+  }
+  if(path === '/google/off'){
+    const box = await getKept(env, 'google', null); await keep(env, 'google', null); gPass = null;
+    if(box) try{ await gAsk('https://oauth2.googleapis.com/revoke', { token: await gOpen(env, box) }); }catch(e){}
+    return json({ on: false });
+  }
+  let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){}
+  const bad = () => refuse(400, 'The relay does not allow that request.');
+  if(!q || typeof q !== 'object' || !Object.hasOwn(G_TOOLS, q.tool) || !q.args || typeof q.args !== 'object' || Array.isArray(q.args) || body.byteLength > 1e6) bad();
+  const [, check, fields] = G_TOOLS[q.tool];
+  if(Object.keys(q.args).some(k => !fields.includes(k)) || !check(q.args)) bad();
+  if(q.approve !== undefined && !(q.approve && typeof q.approve.state === 'string' && q.approve.state.length < 100000 && /^[A-Z_]{3,40}$/.test(q.approve.choice))) bad();
+  const got = await googleDo(env, q.tool, q.args, q.approve);
+  if(got.ask){
+    const one = got.ask.inputRequests && got.ask.inputRequests.approval_choice, p = one && one.params, f = p && p.requestedSchema && p.requestedSchema.properties && p.requestedSchema.properties.approval_choice || {};
+    const values = f.enum || (f.oneOf || []).map(o => o.const), names = f.enumNames || (f.oneOf || []).map(o => o.title);
+    if(!values || !values.length || typeof got.ask.requestState !== 'string') refuse(502, 'Google asked something the relay does not understand, so nothing was changed.');
+    return json({ ask: { message: String(p.message || '').slice(0, 1500), options: values.slice(0, 8).map((v, i) => ({ value: String(v), name: String(names[i] || v).slice(0, 80) })), state: got.ask.requestState } });
+  }
+  if(got.why) return json({ error: got.why, status: got.status });
+  return json({ data: plainValue(got.data) });
+}
+// Google sends your browser here after you say yes. It is only believed if this relay started it, within ten minutes, once.
+async function googleBack(request, env){
+  const page = (title, words, status = 200) => new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>JARVIS</title><body style="background:#07050f;color:#e6e1ff;font:18px/1.5 system-ui;display:grid;place-items:center;min-height:90vh;text-align:center;padding:24px"><div><h1 style="font-size:24px">${title}</h1><p>${words}</p></div>`,
+    { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" } });
+  try{
+    const here = new URL(request.url), q = here.searchParams;
+    if(!env.DB || !env.GOOGLE_ID || !env.GOOGLE_SECRET || (q.get('state') || '').length !== 32) return page('Not connected', 'Start again from JARVIS, in Settings under Google Sheets.', 400);
+    const want = await getKept(env, 'google-state', null).catch(() => null);
+    if(!want || want.until < Date.now() || await sha256(text(q.get('state'))) !== want.state) return page('Not connected', 'That sign-in ran out or was not started by JARVIS. Start again from Settings, under Google Sheets.', 400);
+    const once = await env.DB.prepare("DELETE FROM kept WHERE name = 'google-state' AND value = ?1").bind(JSON.stringify(want)).run(); if(!once.meta.changes) return page('Not connected', 'That sign-in was already used.', 400);
+    if(!q.get('code')) return page('Not connected', 'Google was not given permission, so nothing has changed.');
+    const { ok, body } = await gAsk('https://oauth2.googleapis.com/token', { client_id: env.GOOGLE_ID.trim(), client_secret: env.GOOGLE_SECRET.trim(), code: q.get('code'), code_verifier: await gOpen(env, want.box), redirect_uri: `${here.origin}/google/back`, grant_type: 'authorization_code' });
+    if(!ok || !body.refresh_token) return page('Not connected', `Google did not accept the sign-in${/^[\w-]{1,40}$/.test(body.error || '') ? ` (${body.error})` : ''}. Check GOOGLE_ID and GOOGLE_SECRET in Cloudflare.`, 502);
+    if(String(body.scope || '').split(' ').filter(x => x && x !== G_SCOPE).length || !String(body.scope || '').includes(G_SCOPE)) return page('Not connected', 'The box for Drive files was not ticked, or more was allowed than JARVIS needs. Start again and allow just that one.', 400);
+    await keep(env, 'google', await gLock(env, body.refresh_token)); gPass = null;
+    return page('Connected, Sir.', 'Close this tab and go back to JARVIS.');
+  }catch(e){ return page('Not connected', 'Something went wrong. Start again from JARVIS.', 500); }
+}
+
 async function relay(request, env, ctx, path){
   if(!env.DB) refuse(503, 'The relay has no database yet. Add a D1 database named DB in Cloudflare.');
   if(Number(request.headers.get('content-length')) > 8e6) refuse(413, 'That is too large.');
@@ -361,6 +478,8 @@ async function relay(request, env, ctx, path){
   if(brief) return brief;
   const notes = await noteRoutes(request, env, path, body, nonce);
   if(notes) return notes;
+  const google = await googleRoutes(request, env, path, body, nonce);
+  if(google) return google;
   const [, name, arg] = path.split('/'), route = ROUTES[`${request.method} /${name}`];
   if(!route || path.split('/').length > (name === 'speak' ? 3 : 2)) refuse(404, 'The relay does not do that.');
   if(!(name === 'claude' ? env.ANTHROPIC_KEY : env.ELEVEN_KEY)) refuse(503, `The relay is missing ${name === 'claude' ? 'ANTHROPIC_KEY' : 'ELEVEN_KEY'}. Add it in Cloudflare.`);
@@ -408,8 +527,9 @@ export default {
     if(request.method === 'GET' && pathname === '/'){   // open the relay's address in a browser to see what is left to set up
       const line = (ok, what) => `${ok ? '[done]   ' : '[to do]  '}${what}`;
       return new Response([`JARVIS relay is running. Version ${VERSION}.`, '', line(env.ANTHROPIC_KEY, 'ANTHROPIC_KEY'), line(env.ELEVEN_KEY, 'ELEVEN_KEY'), line(env.DB, 'Database named DB'),
-        line(devicesOf(env).length, 'DEVICES (your phone\'s code)')].join('\n'), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
+        line(devicesOf(env).length, 'DEVICES (your phone\'s code)'), '', 'Only for Google Sheets:', line(env.GOOGLE_ID, 'GOOGLE_ID'), line(env.GOOGLE_SECRET, 'GOOGLE_SECRET')].join('\n'), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
     }
+    if(request.method === 'GET' && pathname === '/google/back') return googleBack(request, env);
     if(origin !== allowed) return new Response('Not for you.', { status: 403 });
     const cors = { 'access-control-allow-origin': allowed, vary: 'Origin' };
     if(request.method === 'OPTIONS') return new Response(null, { status: 204, headers: { ...cors, 'access-control-allow-methods': 'GET, POST', 'access-control-max-age': '7200',
