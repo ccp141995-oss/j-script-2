@@ -9,11 +9,13 @@
 //   ANTHROPIC_KEY  (Secret)  your Anthropic API key
 //   ELEVEN_KEY     (Secret)  your ElevenLabs API key
 //   DEVICES        (Secret)  the code JARVIS shows you, one per phone; delete one to block that phone
-//   GOOGLE_ID, GOOGLE_SECRET  (Secrets)  only for Google Sheets: the app made in JARVIS's own Google account
+//   GOOGLE_ID, GOOGLE_SECRET  (Secrets)  only for Google Sheets, Docs, Drive and Calendar: the app made in JARVIS's own Google account
+//   MAPS_KEY       (Secret)  only for travel times, places and weather: a Google Maps key, the free demo one will do
+//   MAPS_VIEW      (Text)    yes, only if you want maps drawn in JARVIS: Google then needs that key in your browser while a map is open
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 15;                                 // shown on the relay's own page, to see that an update arrived
+const VERSION = 16;                                 // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -385,27 +387,53 @@ async function noteRoutes(request, env, path, body, nonce){
   return Response.json({ rev, rows: done[1].results.map(n => wrote && n.rev === rev ? { id: n.id, rev: n.rev } : n) }, { headers: { 'cache-control': 'no-store' } });   // your own come back without their text
 }
 
-// ---------- Google Sheets, in JARVIS's own Google account ----------
-// Two permissions: read anything in that account's Drive, and change only the files made here. Google itself refuses a change to any
-// other file. Assistants must use Google's Workspace servers (sheetsmcp, drivemcp), and only the tools below are passed on: no sharing, no comments.
-const G_SCOPE = 'https://www.googleapis.com/auth/drive.file', G_READ = 'https://www.googleapis.com/auth/drive.readonly', G_VERSION = '2026-07-28', SHEET = 'application/vnd.google-apps.spreadsheet', FOLDER = 'application/vnd.google-apps.folder';
+// ---------- Google Sheets, Docs, Drive and Calendar, in JARVIS's own Google account ----------
+// Permissions: read anything in that account's Drive, change only the files made here (Google itself refuses a change to any other file), and,
+// if you tick the box, the events in that account's calendars. Assistants must use Google's Workspace servers (sheetsmcp, docsmcp, drivemcp,
+// calendarmcp), and only the tools below are passed on: no sharing, no comments, no guests, no invitations.
+const G_SCOPE = 'https://www.googleapis.com/auth/drive.file', G_READ = 'https://www.googleapis.com/auth/drive.readonly', G_VERSION = '2026-07-28', SHEET = 'application/vnd.google-apps.spreadsheet', DOC = 'application/vnd.google-apps.document', FOLDER = 'application/vnd.google-apps.folder';
 const idOk = v => typeof v === 'string' && /^[\w-]{15,100}$/.test(v), rangeOk = v => typeof v === 'string' && v.length > 0 && v.length <= 200 && !/[\u0000-\u001f]/.test(v);
 // Formulas that fetch from, or send to, the internet are refused: a cell could otherwise carry your figures to a stranger's site.
 const cellOk = c => c === null || typeof c === 'boolean' || Number.isFinite(c) || typeof c === 'string' && c.length <= 5000 && !(/^\s*[=+@-]/.test(c) && /\b(IMPORT\w*|IMAGE|HYPERLINK|WEBSERVICE|QUERYAI|AI|GEMINI)\s*\(/i.test(c));
 const rowsOk = v => Array.isArray(v) && v.length > 0 && v.length <= 500 && v.every(row => Array.isArray(row) && row.length <= 60 && row.every(cellOk));
 // A backup is passed on only if it is scrambled: four fields, nothing but numbers and base64 in them.
 const lockedUp = v => typeof v === 'string' && v.length < 6.5e6 && /^\{"iterations":\d{6,7},"zip":1,"salt":"[\w+/=]{16,64}","iv":"[\w+/=]{16}","data":"[\w+/=]+"\}$/.test(v);
+const G_CAL = 'https://www.googleapis.com/auth/calendar.events', G_LIST = 'https://www.googleapis.com/auth/calendar.calendarlist.readonly';
+const only = (o, keys) => !!o && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).every(k => keys.includes(k));
+const spanOk = v => only(v, ['startIndex', 'endIndex']) && Number.isInteger(v.startIndex) && Number.isInteger(v.endIndex) && v.startIndex >= 1 && v.endIndex > v.startIndex;
+// Changes to a document: plain words, headings, bold and bullets. Links and pictures are not among them, since a picture is fetched from its address.
+const DOC_CHANGES = {
+  insertText: q => only(q, ['text', 'location']) && typeof q.text === 'string' && q.text.length > 0 && q.text.length <= 60000 && only(q.location, ['index']) && Number.isInteger(q.location.index) && q.location.index >= 1,
+  deleteContentRange: q => only(q, ['range']) && spanOk(q.range),
+  updateParagraphStyle: q => only(q, ['range', 'paragraphStyle', 'fields']) && spanOk(q.range) && q.fields === 'namedStyleType' && only(q.paragraphStyle, ['namedStyleType']) && ['NORMAL_TEXT', 'TITLE', 'HEADING_1', 'HEADING_2', 'HEADING_3'].includes(q.paragraphStyle.namedStyleType),
+  updateTextStyle: q => only(q, ['range', 'textStyle', 'fields']) && spanOk(q.range) && only(q.textStyle, ['bold']) && (q.fields === 'bold' ? typeof q.textStyle.bold === 'boolean' : q.fields === '*' && q.textStyle.bold === undefined),
+  createParagraphBullets: q => only(q, ['range', 'bulletPreset']) && spanOk(q.range) && ['BULLET_DISC_CIRCLE_SQUARE', 'NUMBERED_DECIMAL_ALPHA_ROMAN'].includes(q.bulletPreset),
+  deleteParagraphBullets: q => only(q, ['range']) && spanOk(q.range)
+};
+const docOk = v => Array.isArray(v) && v.length > 0 && v.length <= 600 && v.every(q => { const k = q && typeof q === 'object' && !Array.isArray(q) ? Object.keys(q) : []; return k.length === 1 && Object.hasOwn(DOC_CHANGES, k[0]) && DOC_CHANGES[k[0]](q[k[0]]); });
+// Calendar times are local, with the zone named beside them. Nobody is ever invited or written to.
+const words = (v, n) => typeof v === 'string' && v.length <= n && !/[\u0000-\u0008\u000b-\u001f]/.test(v), maybe = (v, ok) => v === undefined || ok(v);
+const whenOk = v => typeof v === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(v), zoneOk = v => typeof v === 'string' && /^[A-Za-z][\w+\/-]{1,60}$/.test(v), calOk = v => typeof v === 'string' && /^[\w.+#%@-]{3,200}$/.test(v), eventOk = v => typeof v === 'string' && /^[\w-]{5,1100}$/.test(v);
+const eventBits = a => maybe(a.description, v => words(v, 4000)) && maybe(a.location, v => words(v, 300)) && maybe(a.allDay, v => typeof v === 'boolean') && maybe(a.timeZone, zoneOk) && maybe(a.calendarId, calOk) && a.notificationLevel === 'NONE';
 const G_TOOLS = {   // name: [server, check of the arguments]
   get_values: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range), ['spreadsheetId', 'range']],
   get_spreadsheet: ['sheets', a => idOk(a.spreadsheetId) && (a.ranges === undefined || Array.isArray(a.ranges) && a.ranges.length <= 5 && a.ranges.every(rangeOk)) && Array.isArray(a.fields) && a.fields.length <= 8 && a.fields.every(f => typeof f === 'string' && /^[\w.]{1,120}$/.test(f)), ['spreadsheetId', 'ranges', 'fields', 'includeGridData']],
+  read_doc: ['docs', a => idOk(a.documentId), ['documentId']],
+  update_doc: ['docs', a => idOk(a.documentId) && docOk(a.requests) && maybe(a.writeControl, v => only(v, ['requiredRevisionId']) && typeof v.requiredRevisionId === 'string' && /^[\x21-\x7e]{1,300}$/.test(v.requiredRevisionId)), ['documentId', 'requests', 'writeControl']],
+  list_calendars: ['calendar', a => maybe(a.pageSize, v => Number.isInteger(v) && v > 0 && v <= 100), ['pageSize']],
+  list_events: ['calendar', a => calOk(a.calendarId) && whenOk(a.startTime) && whenOk(a.endTime) && zoneOk(a.timeZone) && maybe(a.fullText, v => words(v, 100)) && maybe(a.orderBy, v => v === 'startTime') && maybe(a.pageSize, v => Number.isInteger(v) && v > 0 && v <= 100), ['calendarId', 'startTime', 'endTime', 'timeZone', 'fullText', 'orderBy', 'pageSize']],
+  get_event: ['calendar', a => eventOk(a.eventId) && calOk(a.calendarId), ['eventId', 'calendarId']],
+  create_event: ['calendar', a => words(a.summary, 200) && a.summary.trim() && whenOk(a.startTime) && whenOk(a.endTime) && eventBits(a) && maybe(a.recurrenceData, v => Array.isArray(v) && v.length === 1 && typeof v[0] === 'string' && /^RRULE:FREQ=[A-Z]+[A-Z0-9=;,]{0,150}$/.test(v[0])), ['summary', 'startTime', 'endTime', 'allDay', 'timeZone', 'description', 'location', 'calendarId', 'recurrenceData', 'notificationLevel']],
+  update_event: ['calendar', a => eventOk(a.eventId) && maybe(a.summary, v => words(v, 200) && v.trim()) && maybe(a.startTime, whenOk) && maybe(a.endTime, whenOk) && (a.startTime === undefined) === (a.endTime === undefined) && eventBits(a), ['eventId', 'summary', 'startTime', 'endTime', 'allDay', 'timeZone', 'description', 'location', 'calendarId', 'notificationLevel']],
+  delete_event: ['calendar', a => eventOk(a.eventId) && calOk(a.calendarId) && a.notificationLevel === 'NONE', ['eventId', 'calendarId', 'notificationLevel']],
   update_values: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.values), ['spreadsheetId', 'range', 'values']],
   append_values: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.values), ['spreadsheetId', 'range', 'values']],
   update_formulas: ['sheets', a => idOk(a.spreadsheetId) && rangeOk(a.range) && rowsOk(a.formulas), ['spreadsheetId', 'range', 'formulas']],
   update_spreadsheet: ['sheets', a => idOk(a.spreadsheetId) && Array.isArray(a.requests) && a.requests.length === 1 && a.requests[0] && Object.keys(a.requests[0]).join() === 'addSheet' && a.requests[0].addSheet && Object.keys(a.requests[0].addSheet).join() === 'properties' && typeof a.requests[0].addSheet.properties?.title === 'string' && a.requests[0].addSheet.properties.title.length <= 100, ['spreadsheetId', 'requests']],
-  search_files: ['drive', a => ([`mimeType = '${SHEET}'`, `mimeType = '${FOLDER}'`, "title contains 'JARVIS backup'"].includes(a.query) || typeof a.query === 'string' && a.query.length <= 700 && /^(title|fullText) contains '[^'\\\u0000-\u001f]{1,80}'( and (title|fullText) contains '[^'\\\u0000-\u001f]{1,80}'){0,7}$/.test(a.query)) && (a.pageSize === undefined || a.pageSize > 0 && a.pageSize <= 100), ['query', 'pageSize', 'orderBy', 'excludeContentSnippets']],
+  search_files: ['drive', a => ([`mimeType = '${SHEET}'`, `mimeType = '${DOC}'`, `mimeType = '${FOLDER}'`, "title contains 'JARVIS backup'"].includes(a.query) || typeof a.query === 'string' && a.query.length <= 700 && /^(title|fullText) contains '[^'\\\u0000-\u001f]{1,80}'( and (title|fullText) contains '[^'\\\u0000-\u001f]{1,80}'){0,7}$/.test(a.query)) && (a.pageSize === undefined || a.pageSize > 0 && a.pageSize <= 100), ['query', 'pageSize', 'orderBy', 'excludeContentSnippets']],
   list_recent_files: ['drive', a => a.orderBy === undefined || ['recency', 'lastModified'].includes(a.orderBy), ['orderBy', 'pageSize', 'excludeContentSnippets']],
   read_file_content: ['drive', a => idOk(a.fileId), ['fileId']],
-  create_file: ['drive', a => typeof a.title === 'string' && a.title.trim() && a.title.length <= 100 && (a.parentId === undefined || idOk(a.parentId)) && (a.textContent === undefined ? [SHEET, FOLDER].includes(a.contentMimeType) && a.disableConversionToGoogleType === undefined
+  create_file: ['drive', a => typeof a.title === 'string' && a.title.trim() && a.title.length <= 100 && (a.parentId === undefined || idOk(a.parentId)) && (a.textContent === undefined ? [SHEET, DOC, FOLDER].includes(a.contentMimeType) && a.disableConversionToGoogleType === undefined
     : a.contentMimeType === 'text/plain' && a.disableConversionToGoogleType === true && /^JARVIS backup [\w -]{1,60}$/.test(a.title) && lockedUp(a.textContent)), ['title', 'contentMimeType', 'parentId', 'textContent', 'disableConversionToGoogleType']],
   download_file_content: ['drive', a => idOk(a.fileId), ['fileId']],
   trash_file: ['drive', a => idOk(a.fileId), ['fileId']]
@@ -416,11 +444,11 @@ async function gLock(env, words){ const iv = crypto.getRandomValues(new Uint8Arr
 async function gOpen(env, box){ return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64url(box.iv) }, await gKey(env), unb64url(box.data))); }
 const gAsk = async (url, form) => { let res; try{ res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form), redirect: 'manual', signal: AbortSignal.timeout(15000) }); }catch(e){ refuse(502, 'The relay could not reach Google.'); } return { ok: res.ok, status: res.status, body: await res.json().catch(() => ({})) }; };
 async function googlePass(env){
-  const box = await getKept(env, 'google', null); if(!box) refuse(409, 'Google is not connected. Connect it in Settings, under Google Drive and Sheets.');
+  const box = await getKept(env, 'google', null); if(!box) refuse(409, 'Google is not connected. Connect it in Settings, under Google.');
   if(gPass && gPass.from === box.data && gPass.until > Date.now()) return gPass.token;
-  let refresh; try{ refresh = await gOpen(env, box); }catch(e){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google Drive and Sheets.'); }
+  let refresh; try{ refresh = await gOpen(env, box); }catch(e){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google.'); }
   const { ok, body } = await gAsk('https://oauth2.googleapis.com/token', { client_id: env.GOOGLE_ID.trim(), client_secret: env.GOOGLE_SECRET.trim(), refresh_token: refresh, grant_type: 'refresh_token' });
-  if(!ok && body.error === 'invalid_grant'){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google Drive and Sheets.'); }
+  if(!ok && body.error === 'invalid_grant'){ await keep(env, 'google', null); refuse(409, 'Google needs connecting again, in Settings under Google.'); }
   if(!ok || !body.access_token) refuse(502, `Google would not let the relay in${/^[\w-]{1,40}$/.test(body.error || '') ? ` (${body.error})` : ''}.`);
   gPass = { token: body.access_token, until: Date.now() + Math.max(60, (body.expires_in || 3600) - 300) * 1000, from: box.data }; return gPass.token;
 }
@@ -441,6 +469,7 @@ async function googleDo(env, name, args, approve){
     catch(e){ refuse(504, 'Google did not answer in time.'); }
     if(res.status === 401 && !again){ gPass = null; return send(a, true); }
     const raw = await res.text(); let out = null;
+    if(name === 'read_doc' && res.ok && raw.length > 300000 && !(res.headers.get('content-type') || '').includes('event-stream')) return raw.length > 8e6 ? { why: 'That document is too long to work on here.', status: 400 } : { whole: raw };   // a long one is opened on the phone, as there is little time for it here
     if((res.headers.get('content-type') || '').includes('event-stream')){ for(const line of raw.split('\n')) if(line.startsWith('data:')) try{ const m = JSON.parse(line.slice(5)); if(m && (m.result || m.error)) out = m; }catch(e){} } else try{ out = JSON.parse(raw); }catch(e){}
     const r = out && out.result, said = r && Array.isArray(r.content) ? r.content.filter(c => c && c.type === 'text').map(c => c.text).join('\n') : '';
     if(r && r.resultType === 'input_required') return { ask: r };
@@ -470,13 +499,14 @@ async function googleRoutes(request, env, path, body, nonce){
   if(!['/google', '/google/start', '/google/do', '/google/off'].includes(path)) return null;
   const ready = !!(env.GOOGLE_ID && env.GOOGLE_SECRET), json = o => Response.json(o, { headers: { 'cache-control': 'no-store' } });
   await setAside(env, nonce, 0); await briefTables(env);
-  if(request.method === 'GET' && path === '/google'){ const box = ready ? await getKept(env, 'google', null) : null; return json({ ready, on: !!box, all: !!(box && box.all) }); }   // all: may read the whole Drive
+  if(request.method === 'GET' && path === '/google'){ const box = ready ? await getKept(env, 'google', null) : null; return json({ ready, on: !!box, all: !!(box && box.all), cal: !!(box && box.cal) }); }   // all: may read the whole Drive. cal: may use the calendars
   if(request.method !== 'POST' || path === '/google') refuse(404, 'The relay does not do that.');
   if(!ready) refuse(503, 'The relay is missing GOOGLE_ID or GOOGLE_SECRET. Add them in Cloudflare.');
   if(path === '/google/start'){
+    let want = {}; try{ want = JSON.parse(new TextDecoder().decode(body)) || {}; }catch(e){}
     const state = b64url(crypto.getRandomValues(new Uint8Array(24))), verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
     await keep(env, 'google-state', { state: await sha256(text(state)), box: await gLock(env, verifier), until: Date.now() + 600000 });
-    return json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({ client_id: env.GOOGLE_ID.trim(), redirect_uri: `${new URL(request.url).origin}/google/back`, response_type: 'code', scope: `${G_SCOPE} ${G_READ}`, access_type: 'offline', prompt: 'consent', state, code_challenge: await sha256(text(verifier)), code_challenge_method: 'S256' })}` });
+    return json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({ client_id: env.GOOGLE_ID.trim(), redirect_uri: `${new URL(request.url).origin}/google/back`, response_type: 'code', scope: [G_SCOPE, G_READ, ...(want.calendar === true ? [G_CAL, G_LIST] : [])].join(' '), access_type: 'offline', prompt: 'consent', state, code_challenge: await sha256(text(verifier)), code_challenge_method: 'S256' })}` });
   }
   if(path === '/google/off'){
     const box = await getKept(env, 'google', null); await keep(env, 'google', null); gPass = null;
@@ -490,6 +520,7 @@ async function googleRoutes(request, env, path, body, nonce){
   if(Object.keys(q.args).some(k => !fields.includes(k)) || !check(q.args)) bad();
   if(q.approve !== undefined && !(q.approve && typeof q.approve.state === 'string' && q.approve.state.length < 100000 && /^[A-Z_]{3,40}$/.test(q.approve.choice))) bad();
   const got = await googleDo(env, q.tool, q.args, q.approve);
+  if(got.whole) return new Response(`{"whole":${got.whole}}`, { headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
   if(got.ask) return json({ ask: askedBy(got) });
   if(got.why) return json({ error: got.why, status: got.status });
   if(q.tool === 'read_file_content' && got.data && typeof got.data.fileContent === 'string' && got.data.fileContent.length > 400000) got.data = { ...got.data, fileContent: got.data.fileContent.slice(0, 400000), cut: true };
@@ -501,25 +532,107 @@ async function googleBack(request, env){
     { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" } });
   try{
     const here = new URL(request.url), q = here.searchParams;
-    if(!env.DB || !env.GOOGLE_ID || !env.GOOGLE_SECRET || (q.get('state') || '').length !== 32) return page('Not connected', 'Start again from JARVIS, in Settings under Google Drive and Sheets.', 400);
+    if(!env.DB || !env.GOOGLE_ID || !env.GOOGLE_SECRET || (q.get('state') || '').length !== 32) return page('Not connected', 'Start again from JARVIS, in Settings under Google.', 400);
     const want = await getKept(env, 'google-state', null).catch(() => null);
-    if(!want || want.until < Date.now() || await sha256(text(q.get('state'))) !== want.state) return page('Not connected', 'That sign-in ran out or was not started by JARVIS. Start again from Settings, under Google Drive and Sheets.', 400);
+    if(!want || want.until < Date.now() || await sha256(text(q.get('state'))) !== want.state) return page('Not connected', 'That sign-in ran out or was not started by JARVIS. Start again from Settings, under Google.', 400);
     const once = await env.DB.prepare("DELETE FROM kept WHERE name = 'google-state' AND value = ?1").bind(JSON.stringify(want)).run(); if(!once.meta.changes) return page('Not connected', 'That sign-in was already used.', 400);
     if(!q.get('code')) return page('Not connected', 'Google was not given permission, so nothing has changed.');
     const { ok, body } = await gAsk('https://oauth2.googleapis.com/token', { client_id: env.GOOGLE_ID.trim(), client_secret: env.GOOGLE_SECRET.trim(), code: q.get('code'), code_verifier: await gOpen(env, want.box), redirect_uri: `${here.origin}/google/back`, grant_type: 'authorization_code' });
     if(!ok || !body.refresh_token) return page('Not connected', `Google did not accept the sign-in${/^[\w-]{1,40}$/.test(body.error || '') ? ` (${body.error})` : ''}. Check GOOGLE_ID and GOOGLE_SECRET in Cloudflare.`, 502);
     const given = String(body.scope || '').split(' ').filter(Boolean);
-    if(given.some(x => x !== G_SCOPE && x !== G_READ) || !given.includes(G_SCOPE)) return page('Not connected', 'The box for Drive files was not ticked, or more was allowed than JARVIS needs. Start again and tick just the two Drive boxes.', 400);
-    await keep(env, 'google', { ...await gLock(env, body.refresh_token), all: given.includes(G_READ) }); gPass = null;
-    return page('Connected, Sir.', given.includes(G_READ) ? 'Close this tab and go back to JARVIS.' : 'He can only see files he made himself, because the box for seeing all Drive files was not ticked. Close this tab and go back to JARVIS.');
+    if(given.some(x => ![G_SCOPE, G_READ, G_CAL, G_LIST].includes(x)) || !given.includes(G_SCOPE)) return page('Not connected', 'The box for Drive files was not ticked, or more was allowed than JARVIS needs. Start again and tick the boxes it shows.', 400);
+    await keep(env, 'google', { ...await gLock(env, body.refresh_token), all: given.includes(G_READ), cal: given.includes(G_CAL) }); gPass = null;
+    return page('Connected, Sir.', `${given.includes(G_READ) ? '' : 'He can only see files he made himself, because the box for seeing all Drive files was not ticked. '}${given.includes(G_CAL) ? 'He can use his calendar. ' : ''}Close this tab and go back to JARVIS.`);
   }catch(e){ return page('Not connected', 'Something went wrong. Start again from JARVIS.', 500); }
+}
+
+// ---------- Google Maps: travel times, places and weather ----------
+// The key stays here. Only these three lookups are passed on, with their own daily limits, set so that even a key with a card behind it stays
+// within what Google gives free each month. Nothing that is asked or answered is kept. For places and weather your position is
+// rounded to about a hundred metres; for a route it is exact, or the turns would be wrong.
+const MAPS_DAY = { places: 30, route: 90, weather: 90, view: 60 }, MAPS_PLACE = ['id', 'displayName', 'shortFormattedAddress', 'location', 'googleMapsUri', 'primaryTypeDisplayName', 'businessStatus', 'nationalPhoneNumber', 'currentOpeningHours'].map(k => `places.${k}`).join(',');
+const mapsView = env => /^yes$/i.test(String(env.MAPS_VIEW || '').trim());
+const mapsReady = env => /^[\w-]{20,200}$/.test(String(env.MAPS_KEY || '').trim());
+const spot = v => only(v, ['lat', 'lng']) && Math.abs(v.lat) <= 90 && Math.abs(v.lng) <= 180 && Number.isFinite(v.lat) && Number.isFinite(v.lng) ? { latitude: Math.round(v.lat * 1000) / 1000, longitude: Math.round(v.lng * 1000) / 1000 } : null;
+const plainWords = (v, n) => typeof v === 'string' && v.trim().length > 0 && v.length <= n && !/[\u0000-\u001f]/.test(v);
+const metres = (a, b) => { const r = Math.PI / 180, h = Math.sin((b.latitude - a.latitude) * r / 2) ** 2 + Math.cos(a.latitude * r) * Math.cos(b.latitude * r) * Math.sin((b.longitude - a.longitude) * r / 2) ** 2; return Math.round(12742000 * Math.asin(Math.sqrt(h))); };
+async function mapsRoutes(request, env, path, body, nonce){
+  if(path !== '/maps') return null; if(request.method !== 'POST') refuse(404, 'The relay does not do that.');
+  let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){} const bad = () => refuse(400, 'The relay does not allow that request.'), json = o => Response.json(o, { headers: { 'cache-control': 'no-store' } });
+  if(!q || typeof q !== 'object' || Array.isArray(q) || body.byteLength > 5000) bad();
+  await setAside(env, nonce, 0); await env.DB.prepare('CREATE TABLE IF NOT EXISTS maps(day TEXT, what TEXT, n INTEGER, PRIMARY KEY(day, what)) WITHOUT ROWID').run();
+  if(q.do === 'ready'){ const { results } = await env.DB.prepare('SELECT what, n FROM maps WHERE day = ?1').bind(today()).all(); return json({ ready: mapsReady(env), view: mapsReady(env) && mapsView(env), used: Object.fromEntries(results.map(x => [x.what, x.n])), limit: MAPS_DAY }); }
+  if(!Object.hasOwn(MAPS_DAY, q.do)) bad();
+  if(!mapsReady(env)) refuse(503, 'Maps is not set up yet. Add MAPS_KEY in Cloudflare.');
+  if(q.do === 'view' && !mapsView(env)) refuse(403, 'Maps on the screen are switched off. Add MAPS_VIEW in Cloudflare, with the value yes.');
+  let url, send = null, mask = '', here = null;
+  if(q.do === 'places'){
+    here = q.near === undefined ? null : spot(q.near); if(!only(q, ['do', 'words', 'near', 'open', 'closest']) || !plainWords(q.words, 200) || q.near !== undefined && !here) bad();
+    url = 'https://places.googleapis.com/v1/places:searchText'; mask = MAPS_PLACE;
+    send = { textQuery: q.words, pageSize: 8, ...(here ? { locationBias: { circle: { center: here, radius: 20000 } } } : {}), ...(q.open === true ? { openNow: true } : {}), ...(q.closest === true && here ? { rankPreference: 'DISTANCE' } : {}) };
+  }
+  else if(q.do === 'route'){
+    const exact = v => spot(v) && { latitude: Math.round(v.lat * 1e5) / 1e5, longitude: Math.round(v.lng * 1e5) / 1e5 }, way = v => v === undefined ? {} : Number.isInteger(v) && v >= 0 && v < 360 ? { heading: v } : null;
+    const end = v => { if(only(v, ['at', 'heading']) && v.at){ const p = exact(v.at), h = way(v.heading); return p && h && { location: { latLng: p, ...h } }; } if(only(v, ['place'])) return typeof v.place === 'string' && /^[\w-]{10,300}$/.test(v.place) && { placeId: v.place }; return only(v, ['text']) && plainWords(v.text, 200) && { address: v.text }; };
+    const origin = end(q.from), destination = end(q.to), mode = { driving: 'DRIVE', walking: 'WALK', bicycling: 'BICYCLE', transit: 'TRANSIT' }[q.mode || 'driving'], leave = q.leave === undefined ? 0 : Date.parse(q.leave);
+    const avoid = q.avoid === undefined ? [] : q.avoid; if(!only(q, ['do', 'from', 'to', 'mode', 'leave', 'avoid']) || !Array.isArray(avoid) || avoid.some(x => !['highways', 'tolls', 'ferries'].includes(x)) || !origin || !destination || !mode || q.leave !== undefined && !(typeof q.leave === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(q.leave) && leave < Date.now() + 300 * 86400000)) bad();
+    url = 'https://routes.googleapis.com/directions/v2:computeRoutes'; mask = 'routes.duration,routes.staticDuration,routes.distanceMeters,routes.description,routes.warnings,routes.legs.steps.distanceMeters,routes.legs.steps.navigationInstruction,routes.legs.steps.polyline.encodedPolyline';
+    send = { origin, destination, travelMode: mode, units: 'METRIC', ...(mode === 'DRIVE' ? { routingPreference: 'TRAFFIC_AWARE', ...(avoid.length ? { routeModifiers: { avoidHighways: avoid.includes('highways'), avoidTolls: avoid.includes('tolls'), avoidFerries: avoid.includes('ferries') } } : {}) } : {}), ...(leave > Date.now() + 60000 ? { departureTime: new Date(leave).toISOString() } : {}) };
+  }
+  else if(q.do === 'view'){ if(!only(q, ['do'])) bad(); }
+  else {
+    const at = spot(q.at), what = { now: 'currentConditions', hours: 'forecast/hours', days: 'forecast/days' }[q.kind]; if(!only(q, ['do', 'at', 'kind']) || !at || !what) bad();
+    url = `https://weather.googleapis.com/v1/${what}:lookup?${new URLSearchParams({ 'location.latitude': at.latitude, 'location.longitude': at.longitude, unitsSystem: 'METRIC', ...(q.kind === 'hours' ? { hours: 24, pageSize: 24 } : q.kind === 'days' ? { days: 7, pageSize: 7 } : {}) })}`;
+  }
+  const put = await env.DB.batch([env.DB.prepare('DELETE FROM maps WHERE day < ?1').bind(today()), env.DB.prepare('INSERT INTO maps(day, what, n) VALUES(?1, ?2, 1) ON CONFLICT(day, what) DO UPDATE SET n = n + 1 WHERE n < ?3').bind(today(), q.do, MAPS_DAY[q.do])]);
+  if(!put[1].meta.changes) refuse(429, `That is all the ${{ places: 'place searches', route: 'travel times', weather: 'weather checks', view: 'maps' }[q.do]} for today: ${MAPS_DAY[q.do]} a day, to stay free.`);
+  if(q.do === 'view') return json({ key: String(env.MAPS_KEY).trim() });
+  let res; try{ res = await fetch(url, { method: send ? 'POST' : 'GET', redirect: 'manual', signal: AbortSignal.timeout(15000), headers: { 'x-goog-api-key': String(env.MAPS_KEY).trim(), ...(mask ? { 'x-goog-fieldmask': mask } : {}), ...(send ? { 'content-type': 'application/json' } : {}) }, ...(send ? { body: JSON.stringify(send) } : {}) }); }
+  catch(e){ refuse(504, 'Google Maps did not answer in time.'); }
+  const got = await res.json().catch(() => null);
+  if(!res.ok || !got) return json({ error: res.status === 429 ? "Google's own free limit for today is reached. It starts again tomorrow." : res.status === 403 || got && /API key/i.test(got.error && got.error.message || '') ? 'Google did not accept the Maps key for that. Check MAPS_KEY in Cloudflare.' : `Google Maps could not do that (${String(got && got.error && got.error.message || res.status).slice(0, 160)})`, status: res.status });
+  if(q.do === 'route') return json({ routes: (got.routes || []).slice(0, 1).map(x => ({ secs: parseInt(x.duration) || 0, usual: parseInt(x.staticDuration) || 0, metres: x.distanceMeters || 0, by: String(x.description || '').slice(0, 200), notes: (x.warnings || []).slice(0, 3).map(w => String(w).slice(0, 200)),
+    steps: (x.legs || []).flatMap(l => l.steps || []).slice(0, 400).map(y => ({ m: y.distanceMeters || 0, say: String(y.navigationInstruction && y.navigationInstruction.instructions || '').slice(0, 300), path: String(y.polyline && y.polyline.encodedPolyline || '').slice(0, 60000) })) })) });
+  if(q.do === 'places') return json({ places: (got.places || []).slice(0, 8).map(p => ({ id: p.id, name: String(p.displayName && p.displayName.text || '').slice(0, 120), address: String(p.shortFormattedAddress || '').slice(0, 200), kind: String(p.primaryTypeDisplayName && p.primaryTypeDisplayName.text || '').slice(0, 60), phone: p.nationalPhoneNumber || '', url: p.googleMapsUri || '', shut: p.businessStatus && p.businessStatus !== 'OPERATIONAL' ? p.businessStatus : '', open: p.currentOpeningHours ? p.currentOpeningHours.openNow : undefined, hours: (p.currentOpeningHours && p.currentOpeningHours.weekdayDescriptions || []).slice(0, 7), at: p.location ? { lat: p.location.latitude, lng: p.location.longitude } : null, away: here && p.location ? metres(here, p.location) : null })) });
+  return json({ weather: got });
+}
+
+// The page a map is drawn on. It lives here, at another address than JARVIS, so that Google's code on it can't reach anything of his: the browser
+// keeps the two apart. It holds nothing itself. JARVIS hands it the key and the line to draw, and it listens to nobody else.
+const MAP_PAGE = `
+const home = document.documentElement.dataset.home, say = m => parent.postMessage(m, home); let map = null, line = null, me = null, end = null, ring = null, last = null, asked = false, box = null;
+window.gm_authFailure = () => say({ map: 'refused' });
+const at = p => ({ lat: p[0], lng: p[1] });
+function fit(){ if(box && map) map.fitBounds(box, 36); }
+function draw(m){
+  const g = google.maps;
+  if(m.path){ last = m; if(line) line.setMap(null); if(end) end.setMap(null); box = new g.LatLngBounds(); m.path.forEach(p => box.extend(at(p)));
+    line = new g.Polyline({ map, path: m.path.map(at), strokeColor: '#5b4bff', strokeOpacity: .9, strokeWeight: 6 }); end = new g.Marker({ map, position: at(m.path[m.path.length - 1]), title: m.name }); if(m.here) box.extend(at(m.here)); fit(); }
+  if(m.here){ const c = at(m.here); if(!me){ me = new g.Circle({ map, center: c, radius: 12, strokeColor: '#ffffff', strokeWeight: 3, fillColor: '#1a73e8', fillOpacity: 1, zIndex: 5 }); ring = new g.Circle({ map, center: c, radius: m.off || 0, strokeWeight: 0, fillColor: '#1a73e8', fillOpacity: .15 }); }
+    me.setCenter(c); ring.setCenter(c); ring.setRadius(Math.min(m.off || 0, 3000)); size(); if(m.follow){ map.panTo(c); if(map.getZoom() < 15) map.setZoom(16); } }
+  if(m.fit) fit();
+}
+const size = () => { if(me) me.setRadius(Math.max(6, 7 * 156543 * Math.cos(me.getCenter().lat() * Math.PI / 180) / Math.pow(2, map.getZoom()))); };
+const waiting = [];
+window.jarvisMap = () => { map = new google.maps.Map(document.getElementById('map'), { center: { lat: 50.45, lng: -104.6 }, zoom: 11, disableDefaultUI: true, zoomControl: true, gestureHandling: 'greedy', clickableIcons: false, colorScheme: 'FOLLOW_SYSTEM' }); map.addListener('zoom_changed', size); waiting.splice(0).forEach(draw); say({ map: 'drawn' }); };
+addEventListener('message', e => {
+  const m = e.data; if(e.origin !== home || e.source !== parent || !m || typeof m !== 'object') return;
+  if(m.key && !asked){ asked = true; const s = document.createElement('script'); s.nonce = window.pass; s.async = true; s.src = 'https://maps.googleapis.com/maps/api/js?' + new URLSearchParams({ key: m.key, callback: 'jarvisMap', loading: 'async', v: 'quarterly' }); s.onerror = () => say({ map: 'failed' }); document.head.append(s); }
+  if(m.path || m.here || m.fit) map ? draw(m) : waiting.push(m);
+});
+say({ map: 'ready' });`;
+function mapPage(env){
+  const pass = b64url(crypto.getRandomValues(new Uint8Array(18))), home = env.TEST_ORIGIN || ORIGIN;
+  return new Response(`<!doctype html><html lang="en" data-home="${home}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Map</title><style nonce="${pass}">html,body,#map{height:100%;margin:0;background:#120e22}</style></head><body><div id="map"></div><script nonce="${pass}">window.pass = '${pass}';${MAP_PAGE}</script></body></html>`,
+    { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'strict-origin', 'permissions-policy': 'geolocation=(), microphone=(), camera=()',
+      'content-security-policy': `default-src 'none'; script-src 'nonce-${pass}' 'strict-dynamic' https: 'unsafe-eval' blob:; img-src https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.googleusercontent.com data:; frame-src https://*.google.com; connect-src https://*.googleapis.com https://*.google.com https://*.gstatic.com data: blob:; font-src https://fonts.gstatic.com; style-src 'nonce-${pass}' https://fonts.googleapis.com; worker-src blob:; frame-ancestors ${home}; base-uri 'none'; form-action 'none'` } });
 }
 
 // ---------- overnight research, done by your own Claude scheduled task ----------
 // The phone sends a request you tapped Send on. The relay starts the one task RESEARCH_URL names; its token can start that task and do nothing
 // else. The task hands its report in at /report with a code made for that one job: it works once, for half a day, and can only hand in, never read.
 // The report goes into JARVIS's Drive. Until it is there it is kept here, scrambled, for a week at most.
-const R_WAIT = 6 * 3600000, R_CODE = 12 * 3600000, R_KEEP = 7 * 86400000, R_LIST = 45 * 86400000, R_BYTES = 150000, DOC = 'application/vnd.google-apps.document';
+const R_WAIT = 6 * 3600000, R_CODE = 12 * 3600000, R_KEEP = 7 * 86400000, R_LIST = 45 * 86400000, R_BYTES = 150000;
 const researchReady = env => /^https:\/\/api\.anthropic\.com\/v1\/claude_code\/routines\/trig_[\w-]{5,80}\/fire$/.test(String(env.RESEARCH_URL || '').trim()) && /^[\w-]{20,400}$/.test(String(env.RESEARCH_TOKEN || '').trim());
 const researchCap = env => { const n = Number(env.RESEARCH_LIMIT); return env.RESEARCH_LIMIT && n >= 0 && n <= 5 ? Math.floor(n) : 2; };
 const rTable = env => env.DB.prepare('CREATE TABLE IF NOT EXISTS research(id TEXT PRIMARY KEY, day TEXT, at INTEGER, state TEXT, code TEXT, topic TEXT, report TEXT, busy INTEGER, info TEXT) WITHOUT ROWID').run();
@@ -712,6 +825,8 @@ async function relay(request, env, ctx, path){
   if(research) return research;
   const push = await pushRoutes(request, env, path, body, nonce, phone.device);
   if(push) return push;
+  const maps = await mapsRoutes(request, env, path, body, nonce);
+  if(maps) return maps;
   const google = await googleRoutes(request, env, path, body, nonce);
   if(google) return google;
   const [, name, arg] = path.split('/'), route = ROUTES[`${request.method} /${name}`];
@@ -790,9 +905,10 @@ export default {
     if(request.method === 'GET' && pathname === '/'){   // open the relay's address in a browser to see what is left to set up
       const line = (ok, what) => `${ok ? '[done]   ' : '[to do]  '}${what}`;
       return new Response([`JARVIS relay is running. Version ${VERSION}.`, '', line(env.ANTHROPIC_KEY, 'ANTHROPIC_KEY'), line(env.ELEVEN_KEY, 'ELEVEN_KEY'), line(env.DB, 'Database named DB'),
-        line(devicesOf(env).length, 'DEVICES (your phone\'s code)'), '', 'Only for Google Sheets:', line(env.GOOGLE_ID, 'GOOGLE_ID'), line(env.GOOGLE_SECRET, 'GOOGLE_SECRET'), '', 'Only for overnight research:', line(researchReady(env), 'RESEARCH_URL and RESEARCH_TOKEN')].join('\n'), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
+        line(devicesOf(env).length, 'DEVICES (your phone\'s code)'), '', 'Only for Google Drive, Sheets, Docs and Calendar:', line(env.GOOGLE_ID, 'GOOGLE_ID'), line(env.GOOGLE_SECRET, 'GOOGLE_SECRET'), '', 'Only for travel times, places and weather:', line(mapsReady(env), 'MAPS_KEY'), line(mapsView(env), 'MAPS_VIEW (only for maps drawn in JARVIS: the word yes)'), '', 'Only for overnight research:', line(researchReady(env), 'RESEARCH_URL and RESEARCH_TOKEN')].join('\n'), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
     }
     if(request.method === 'GET' && pathname === '/google/back') return googleBack(request, env);
+    if(request.method === 'GET' && pathname === '/map' && !search) return mapPage(env);
     if(pathname === '/report') return handIn(request, env, ctx);
     if(origin !== allowed) return new Response('Not for you.', { status: 403 });
     const cors = { 'access-control-allow-origin': allowed, vary: 'Origin' };
