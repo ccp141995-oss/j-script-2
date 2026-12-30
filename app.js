@@ -179,18 +179,21 @@ function runsOf(text, each){   // a number for every run of words
   const code = w.map(x => { let n = 2166136261; for(let i = 0; i < x.length; i++) n = Math.imul(n ^ x.charCodeAt(i), 16777619); return n >>> 0; });
   for(let i = 0; i + COPIED <= code.length; i++){ let a = 17, b = 31; for(let k = i; k < i + COPIED; k++){ a = Math.imul(a, 31) + code[k] | 0; b = Math.imul(b ^ code[k], 16777619); } if(each((a >>> 0) * 1048576 + (b >>> 12)) === false) return; }
 }
+function inOrder(list, n){ let a = 0, b = list.length - 1; while(a <= b){ const m = a + b >> 1; if(list[m] === n) return true; if(list[m] < n) a = m + 1; else b = m - 1; } return false; }
+async function knowPrivate(){ for(const f of files) if(f.local && !fileTexts.has(f.id)) try{ await textsOf(f); }catch(e){} }   // so a passage pasted in is caught even if the file hasn't been opened yet
 function keepPrivate(name, body){
   if(typeof body !== 'string' || !['claude', 'speak'].includes(name)) return;
   const words = [], walk = v =>{ if(typeof v === 'string') words.push(v); else if(v && typeof v === 'object'){ if(v.type === 'image'){ if(!v.source || !clearedPictures.has(v.source.data)) throw new Error('that picture is not one he may see, so it was not sent'); return; } for(const k of Object.keys(v)) walk(v[k]); } };
   let q; try{ q = JSON.parse(body); }catch(e){ throw new Error('that request could not be checked, so it was not sent'); }
   walk(name === 'claude' ? { system: q.system, messages: q.messages, tools: q.tools } : q.text);
   for(const f of files){
-    const x = f.local && fileTexts.get(f.id); if(!x) continue;   // only a file that has been opened since unlocking can be in memory at all
-    if(!x.runs){ x.runs = new Set(); for(const p of x.pages) runsOf(p.text, n =>{ x.runs.add(n); }); }
-    for(const t of words) runsOf(t, n =>{ if(x.runs.has(n)) throw Object.assign(new Error(`that has wording from ${f.name} in it, which is private, so nothing was sent`), { kept: true }); });
+    const x = f.local && fileTexts.get(f.id); if(!x) continue;   // knowPrivate() has just seen to it that they are all here, unless one can't be read at all
+    if(!x.runs){ const all = []; for(const p of x.pages) runsOf(p.text, n =>{ all.push(n); }); x.runs = Float64Array.from(all).sort(); }
+    for(const t of words) runsOf(t, n =>{ if(inOrder(x.runs, n)) throw Object.assign(new Error(`that has wording from ${f.name} in it, which is private, so nothing was sent`), { kept: true }); });
   }
 }
 async function call(name, { method = 'POST', headers = {}, body, signal, arg = '', seconds } = {}, again){
+  if(name === 'claude' || name === 'speak'){ const lock = vaultKey; await knowPrivate(); if(lock !== vaultKey) throw new Error('JARVIS is locked'); }
   keepPrivate(name, body);
   if(testing && ['speak', 'hear', 'pass', 'voices'].includes(name)) throw new Error('ElevenLabs is off: testing mode is on');   // the one door every ElevenLabs request goes through
   const [direct, relayed] = SERVICES[name];
@@ -232,6 +235,7 @@ function saveVault(){
   return save;
 }
 async function setPasscode(passcode){
+  await holdOpen();
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const key = await deriveKey(passcode, salt, VAULT_ITERATIONS);
   const before = [vaultKey, vaultSalt];
@@ -239,7 +243,35 @@ async function setPasscode(passcode){
   try{ await saveVault(); }catch(e){ [vaultKey, vaultSalt] = before; throw e; }
   costSaved = pastSaved = ''; if(!state.locked){ saveCosts(); saveHistory(); }   // under the new passcode
 }
+// ---------- one JARVIS at a time ----------
+// Two open copies, such as the home screen app and a browser tab, would each save their own idea of your files and memories, the
+// later one over the other. So the newest copy takes over, and an older one saves what it has and steps aside.
+const openCopies = typeof BroadcastChannel === 'function' ? new BroadcastChannel('jarvis-open') : null;
+let letGo = null;   // set while this copy is the one in use
+function takeOpen(opts){
+  return new Promise(done =>{
+    let mine = null;
+    navigator.locks.request('jarvis-open', opts, lock =>{ if(!lock){ done(false); return; } return new Promise(free =>{ letGo = mine = free; done(true); }); })
+      .catch(()=>{ done(false); if(mine && letGo === mine){ letGo = null; stepAside(true); } });
+  });
+}
+async function holdOpen(){   // before anything saved is read
+  if(letGo || !navigator.locks || !openCopies) return;
+  if(await takeOpen({ ifAvailable: true })) return;
+  openCopies.postMessage('let go');
+  const wait = new AbortController(), timer = setTimeout(()=> wait.abort(), 1500), got = await takeOpen({ signal: wait.signal }); clearTimeout(timer);
+  if(!got) await takeOpen({ steal: true });   // that copy is asleep in the background
+}
+async function stepAside(late){   // late: another copy is already in use, so nothing from here may be saved any more
+  if(state.locked){ if(letGo){ letGo(); letGo = null; } return; }
+  const saves = late ? [] : [lastSave, saveCosts(), (leaveTab(), saveHistory())];
+  lockNow(false, true); await Promise.allSettled(saves);
+  if(letGo){ letGo(); letGo = null; }
+}
+if(openCopies) openCopies.onmessage = e =>{ if(e.data === 'let go' && letGo) stepAside(); };
+
 async function openVault(passcode){
+  await holdOpen();
   const { key, salt, contents } = await unsealed(JSON.parse(localStorage.getItem(VAULT)), passcode);
   useVault(key, salt, contents);
 }
@@ -300,6 +332,7 @@ async function resumeSession(){   // true if JARVIS is still signed in from last
   const left = Number(localStorage.getItem(STAY_UNTIL)) - Date.now();
   if(stay === '0' || !localStorage.getItem(VAULT) || !(left > 0 && left <= limitMs())){ endSession(); return false; }
   try{
+    await holdOpen();
     const kept = await sessionStore(s => s.get('key'));
     const v = JSON.parse(localStorage.getItem(VAULT));
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv) }, kept.key, unb64(v.data));
@@ -412,38 +445,39 @@ function showLock(mode, askFinger){
   lockMode = mode;
   const creating = mode === 'create' || mode === 'change';
   const finger = mode === 'unlock' && canFinger && hasFinger();
-  lockUi.lockTitle.textContent = mode === 'unlock' ? 'Unlock JARVIS' : mode === 'finger' ? 'Turn on fingerprint unlock' : mode === 'change' ? 'Change your passcode' : 'Create a passcode';
-  lockUi.lockText.textContent = mode === 'unlock' ? (finger ? 'Use your fingerprint, or enter your passcode.' : 'Enter your passcode to use your saved keys.')
+  lockUi.lockPass.hidden = mode === 'aside';
+  lockUi.lockTitle.textContent = mode === 'aside' ? 'JARVIS is open somewhere else' : mode === 'unlock' ? 'Unlock JARVIS' : mode === 'finger' ? 'Turn on fingerprint unlock' : mode === 'change' ? 'Change your passcode' : 'Create a passcode';
+  lockUi.lockText.textContent = mode === 'aside' ? 'He is in use in another tab or window. Only one can be used at a time, so that neither saves over the other.' : mode === 'unlock' ? (finger ? 'Use your fingerprint, or enter your passcode.' : 'Enter your passcode to use your saved keys.')
     : mode === 'finger' ? 'Enter your passcode once. Your phone will then ask for your fingerprint twice: once to create a passkey, and once to link it to JARVIS.'
     : `Use at least ${MIN_PASSCODE} characters. A few random words is best. It encrypts your keys and can't be recovered if you forget it.`;
-  lockUi.lockGo.textContent = mode === 'unlock' ? 'Unlock' : mode === 'finger' ? 'Continue' : 'Save passcode';
+  lockUi.lockGo.textContent = mode === 'aside' ? 'Use him here' : mode === 'unlock' ? 'Unlock' : mode === 'finger' ? 'Continue' : 'Save passcode';
   lockUi.lockPass2.hidden = !creating;
-  lockUi.lockForgot.hidden = mode === 'create';
+  lockUi.lockForgot.hidden = mode === 'create' || mode === 'aside';
   lockUi.lockForgot.textContent = mode === 'change' || mode === 'finger' ? 'Cancel' : 'Forgot passcode? Erase everything';
   lockUi.lockForgot.dataset.armed = '';
   lockUi.lockPass.value = lockUi.lockPass2.value = lockUi.lockErr.textContent = '';
   lockUi.lockFinger.hidden = !finger;
   lockUi.lock.classList.add('on');
   if(finger){ if(askFinger) setTimeout(fingerUnlock, 300); }   // no keyboard popping up over the prompt
-  else lockUi.lockPass.focus();
+  else if(mode !== 'aside') lockUi.lockPass.focus();
 }
-function lockNow(askFinger){
+function lockNow(askFinger, aside){   // aside: JARVIS is in use in another tab, which stays signed in
   if(!vaultKey) return;
-  saveCosts(); leaveTab(); saveHistory(); clearTimeout(pastTimer);   // they take what they need before the key goes
+  if(!aside){ leaveTab(); Promise.allSettled([lastSave, saveCosts(), saveHistory()]).then(()=>{ if(state.locked && letGo){ letGo(); letGo = null; } }); } clearTimeout(pastTimer);   // they take what they need before the key goes
   if(musicHold){ const d = musicHold; letMusicBe(); askMusic('PUT', resumeAt(d)).catch(()=>{}); }
   keys.anthropic = keys.eleven = keys.baseInstructions = ''; keys.relay = null; phoneKey = null; memories = []; discussions = []; traits = []; profiles = []; editing = null; drawProfiles(); contacts = []; editContact = null; drawContacts(); routines = []; lastRun = null; drawRoutines(); forgetFiles(); spotify = null; musicPass = null; clearInterval(musicTimer); drawMusic(); hideReady(); notices = []; heard = []; renderHeard();
   vaultKey = vaultSalt = null; state.locked = true; clearTimeout(pastTimer); past = []; pastReady = false; pastSaved = ''; document.getElementById('pastFind').value = ''; drawHistory(); renderChips(); costs = []; costSaved = ''; renderCosts();
-  endSession(); keepAwake(); liveToken = null;
-  if(addon) askAddon('close', {}, 3000).catch(()=>{});   // don't leave a signed-in page open behind a locked JARVIS
+  if(!aside) endSession(); keepAwake(); liveToken = null;
+  if(addon && !aside) askAddon('close', {}, 3000).catch(()=>{});   // don't leave a signed-in page open behind a locked JARVIS
   clearTimeout(movedTimer); formAsked = { seen: new Set(), said: '' }; pageUp = false;
   lastDraft = null; briefs = null; drawBriefs(); briefMsg('');
   addon = null; lastPageQuestion = ''; lastAsked = ''; offered = []; pendingTrust = null; unstick(); passGate = ''; drawAddon();
   fillSettings(); els.input.value = '';
   cancelTurn(); stopAllSearches(); renderTop(); chatLog = [];
-  cancelRecording(); stopSpeaking(); setCaption('Locked.', true); closeDrawer(); els.log.replaceChildren(); drawFinger(''); showLock('unlock', askFinger);
+  cancelRecording(); stopSpeaking(); setCaption('Locked.', true); closeDrawer(); els.log.replaceChildren(); drawFinger(''); showLock(aside ? 'aside' : 'unlock', askFinger);
 }
 function afterUnlock(){
-  state.locked = false; lockedWhileAway = false;
+  state.locked = false; lockedWhileAway = false; holdOpen();
   renderCosts();
   keepSession(); keepAwake();
   lockUi.lock.classList.remove('on');
@@ -461,9 +495,11 @@ function afterUnlock(){
   sweepFiles();
   syncAll();
   loadCosts(); loadHistory();
+  setTimeout(()=>{ if(!state.locked) knowPrivate(); }, 1200);
 }
 lockUi.lockForm.onsubmit = async (e)=>{
   e.preventDefault();
+  if(lockMode === 'aside'){ location.reload(); return; }
   const pass = lockUi.lockPass.value;
   lockUi.lockErr.textContent = '';
   if(fingerAsk) fingerAsk.abort();
@@ -1212,9 +1248,9 @@ function renderMemories(){
   };
   $('restoreGo').onclick = async ()=>{
     if(!picked) return;
-    let found, talks, manner;
+    let found, talks, manner, people, book, saved;
     try{ ({ memories: found, discussions: talks, traits: manner, profiles: people, contacts: book, routines: saved } = (await unsealed(picked, $('restorePass').value)).contents); }
-    catch(err){ memoryMsg('Wrong passcode for this backup.'); return; }
+    catch(err){ memoryMsg(err.name === 'OperationError' ? 'Wrong passcode for this backup.' : 'That backup is damaged, so nothing was restored.'); return; }
     if(state.locked || !Array.isArray(found)) return;
     const have = new Set(memories.map(m => m.text.toLowerCase()));
     let id = Math.max(0, ...memories.map(m => m.id));
@@ -1233,7 +1269,7 @@ function renderMemories(){
     let traitId = Math.max(0, ...traits.map(t => t.id));
     const known = new Set(traits.map(t => t.text.toLowerCase()));
     const freshTraits = (Array.isArray(manner) ? manner : [])
-      .filter(t => t && typeof t.text === 'string' && AREAS[t.area] && !known.has(t.text.toLowerCase()) && !NOT_A_STYLE.test(t.text))
+      .filter(t => t && typeof t.text === 'string' && Object.hasOwn(AREAS, t.area) && !known.has(t.text.toLowerCase()) && !NOT_A_STYLE.test(t.text))
       .slice(0, Math.max(0, TRAIT_LIMIT - traits.length))
       .map(t => ({ id: ++traitId, area: t.area, text: t.text.slice(0, TRAIT_MAX), seen: Math.min(SEEN_MAX, Math.max(1, Math.floor(t.seen) || 1)), date: String(t.date || '').slice(0, 10), edited: !!t.edited }));
     await changeMemories(()=>{ memories = memories.concat(fresh); discussions = discussions.concat(freshTalks); traits = traits.concat(freshTraits); profiles = profiles.concat(freshPeople); contacts = contacts.concat(freshBook); routines = routines.concat(freshRoutines); }); drawProfiles(); drawContacts();
@@ -1944,7 +1980,7 @@ async function addFile(file, secret, tell){   // tell: given when this is one of
     try{ await saveVault(); }catch(e){ files = before; throw e; }
     log(`File added: ${total} pages.`, 'ok'); drawFiles();
     const thin = readable < total * .8 ? `${total - readable} of the ${total} pages have little or no text, so he can't find those by searching. You can still open them by page number.` : '';
-    say(`Added, ${total} pages.${thin && ` ${thin}`} Give it the name you'd say out loud.${secret ? ' It is private: he can find and show its pages, but nothing in it ever leaves this device.' : ' He can read it: the few pages that suit a question go to Claude.'}`);
+    say(`Added, ${total} ${total === 1 ? 'page' : 'pages'}.${thin && ` ${thin}`} Give it the name you'd say out loud.${secret ? ' It is private: he can find and show its pages, but nothing in it ever leaves this device.' : ' He can read it: the few pages that suit a question go to Claude.'}`);
     return { ok: true, said: thin };
   }catch(e){
     if(gone()) return;
@@ -1959,14 +1995,29 @@ function readNotes(text){
   const out = []; let topic = '', module = '', now = null;
   const start = title => { now = { topic, module, title: title.slice(0, 120), body: '' }; out.push(now); };
   for(const line of String(text).replace(/\r\n?/g, '\n').split('\n')){
-    const m = line.match(/^(#{1,3}) +(.+?)\s*$/);
+    const m = line.trimEnd().match(/^(#{1,3}) +(\S.*)$/);
     if(m && m[1].length === 1){ topic = m[2].slice(0, 120); module = ''; now = null; }
     else if(m && m[1].length === 2){ module = m[2].slice(0, 120); now = null; }
     else if(m) start(m[2]);
     else if(now) now.body += line + '\n';
     else if(line.trim()){ start(module || topic || 'Notes'); now.body += line + '\n'; }
   }
-  return out.map(d => ({ ...d, body: d.body.trim().slice(0, SECTION_MAX) }));
+  return out.flatMap(d => inParts({ ...d, body: d.body.trim() }));
+}
+function inParts(d){   // a section too long for one page carries on in the next, and nothing is dropped
+  if(d.body.length <= SECTION_MAX) return [d];
+  const out = []; let left = d.body;
+  while(left.length > SECTION_MAX){
+    const room = left.slice(0, SECTION_MAX), at = [room.lastIndexOf('\n\n'), room.lastIndexOf('\n'), room.lastIndexOf('. ') + 1, room.lastIndexOf(' ')].find(i => i > SECTION_MAX / 2) || SECTION_MAX;
+    out.push(left.slice(0, at).trimEnd()); left = left.slice(at).trimStart();
+  }
+  if(left) out.push(left);
+  return out.map((body, i)=> ({ ...d, title: i ? `${d.title.slice(0, 105)} (part ${i + 1})` : d.title, body }));
+}
+async function wordsOf(file){   // the file's text, whichever way it was saved
+  const b = new Uint8Array(await file.arrayBuffer()), kind = b[0] === 255 && b[1] === 254 ? 'utf-16le' : b[0] === 254 && b[1] === 255 ? 'utf-16be' : 'utf-8', text = new TextDecoder(kind).decode(b);
+  let odd = 0; for(let i = 0; i < Math.min(text.length, 20000); i++){ const c = text.charCodeAt(i); if(c < 9 || c > 13 && c < 32 || c === 65533) odd++; }
+  if(odd > 20 && odd > Math.min(text.length, 20000) * .02) throw new Error('not'); return text;
 }
 function writeNotes(list){
   let topic = null, module = null, out = '';
@@ -2144,7 +2195,7 @@ async function stopSync(f){
 }
 async function addNotes(file, gone, id){   // returns a message
   if(file.size > NOTES_MB * 1e6) throw new Error('longnotes');
-  const list = readNotes(await file.text());
+  const list = readNotes(await wordsOf(file));
   if(!list.length) throw new Error('empty');
   if(list.length > NOTES_SECTIONS) throw new Error('longnotes');
   const base = fileTitle(file), old = files.find(f => f.notes && sameName(f.name, base));
@@ -2160,7 +2211,7 @@ async function addNotes(file, gone, id){   // returns a message
   await saveNotes(f, list); if(gone()) return '';
   const before = files; files = [...files, f];
   try{ await saveVault(); }catch(e){ files = before; throw e; }
-  return `Added, ${list.length} sections. Give it the name you'd say out loud.`;
+  return `Added, ${list.length} ${list.length === 1 ? 'section' : 'sections'}. Give it the name you'd say out loud.`;
 }
 function placeFor3(list, topic, module){   // where a new section goes: the end of its module, or of its topic, or of everything
   const last = ok => { for(let i = list.length - 1; i >= 0; i--) if(ok(list[i])) return i + 1; return 0; };
@@ -2279,7 +2330,7 @@ function callBack(tab){   // takes its window away
 }
 async function bringHome(tab){ callBack(tab); if(shownPage === tab) shownPage = null; await showTab(tab); }
 async function putFar(tab, what, f){
-  const far = tab.far, name = tab.notes ? `${tab.name}: ${tab.title}` : `${tab.name}, page ${tab.label}`, page = { name, short: tabName(tab), first: tab.n <= 1, last: tab.n >= f.pages, big: !!tab.big }, no = far.no = (far.no || 0) + 1;
+  const far = tab.far, name = tab.notes ? `${tab.name}: ${tab.title}` : `${tab.name}, page ${tab.label}`, page = { name, short: f.local ? `Page ${tab.label}` : tabName(tab), first: tab.n <= 1, last: tab.n >= f.pages, big: !!tab.big }, no = far.no = (far.no || 0) + 1;
   if(tab.notes) page.tree = flat(what);
   else { page.alt = what.getAttribute('aria-label') || ''; const blob = await new Promise(r => what.toBlob(r, 'image/jpeg', .92)); if(!blob) return; page.image = await blob.arrayBuffer(); what.width = what.height = 0; }
   if(tab.far !== far || state.locked || far.no !== no) return;
@@ -2424,6 +2475,7 @@ document.getElementById('spreadLook').onclick = async ()=>{ const b = document.g
 addEventListener('pagehide', ()=> tabs.forEach(q =>{ if(q.far) try{ q.far.ch.postMessage({ bye: true }); }catch(e){} }));
 document.getElementById('pageEdit').onclick = ()=> editPage().catch(cantOpen);
 function fileCommand(text){   // opening and turning pages, done without Claude
+  if(text.length > 400) return null;   // a command is short
   if(!files.length) return null;
   const say = text.trim().toLowerCase().replace(/[’]/g, "'").replace(/^((hey|ok|okay)[ ,]+)?(jarvis[ ,]+)?/, '').replace(/^(please|can you|could you)\s+/, '').replace(/[.,!?\s]+$/, '').replace(/[ ,]+(please|for me|sir|jarvis)$/, '');
   let m;
@@ -2674,7 +2726,7 @@ function drawFiles(){
   files.forEach(f =>{
     const row = document.createElement('div'), words = document.createElement('div'), name = document.createElement('input'), what = document.createElement('span'), open = document.createElement('button'), del = document.createElement('button');
     row.className = 'routine'; name.type = 'text'; name.value = f.name; name.maxLength = 40; name.setAttribute('aria-label', 'What you call this file');
-    what.textContent = f.notes ? `Notes, ${f.pages} sections. He can read and change them` : `${f.pages} pages, ${(f.size / 1e6).toFixed(1)} MB. ${f.local ? 'Private: nothing in it leaves this device' : 'He can read it: matching pages go to Claude'}`;
+    what.textContent = f.notes ? `Notes, ${f.pages} ${f.pages === 1 ? 'section' : 'sections'}. He can read and change them` : `${f.pages} pages, ${(f.size / 1e6).toFixed(1)} MB. ${f.local ? 'Private: nothing in it leaves this device' : 'He can read it: matching pages go to Claude'}`;
     name.onchange = async ()=>{ const v = name.value.replace(/[^\p{L}\p{N} .]/gu, '').replace(/\s+/g, ' ').trim(); if(!v || files.some(q => q !== f && sameName(q.name, v))){ name.value = f.name; filesMsg(v ? 'Another file has that name.' : 'It needs a name.'); return; } f.name = name.value = v; for(const q of tabs) if(q.id === f.id) q.name = v; drawTabs(); await saveVault().then(()=> filesMsg('Name saved.'), ()=> filesMsg('That could not be saved.')); };
     open.textContent = 'Open'; open.setAttribute('aria-label', `Open ${f.name}`); open.onclick = ()=>{ closeDrawer(); turnPage({ do: 'open', file: f }); };
     del.textContent = 'Delete'; del.setAttribute('aria-label', `Delete ${f.name}`);
@@ -2775,6 +2827,7 @@ const MUSIC_TOOL = { name: 'music', description: "Controls the user's Spotify.",
   kind: { type: 'string', enum: ['track', 'artist', 'album', 'playlist', 'mine'], description: "For play. mine: one of the user's own playlists. playlist: also for a mood or genre." },
   level: { type: 'number', description: 'For volume: 0 to 100.' } }, required: ['do'] } };
 function musicCommand(text){   // the everyday ones, done without Claude
+  if(text.length > 400) return null;   // a command is short
   if(!spotify || !spotify.refresh) return null;
   const say = text.trim().toLowerCase().replace(/[’]/g, "'").replace(/^((hey|ok|okay)[ ,]+)?(jarvis[ ,]+)?/, '').replace(/^(please|can you|could you)\s+/, '').replace(/[.,!?\s]+$/, '').replace(/[ ,]+(please|for me|sir|jarvis)$/, '').replace(/ (?:on|with|using) spotify$/, ' on spotify');
   const recent = Date.now() - musicUsed < 30 * 60000; let m;
@@ -2863,6 +2916,7 @@ document.getElementById('musicOff').onclick = async ()=>{ const id = spotify && 
 // Short, plain commands for the page he has open. These skip Claude, so they are quick and free. Anything else goes to him as usual.
 const BUTTON_NAMES = /^(next|next page|continue|continue reading|continue shopping|(show|see|view|load|read) (more|all|less)|more|back|previous|previous page|close|dismiss|no thanks|not now|maybe later|skip|expand|collapse|got it|ok|okay|page \d{1,3}|menu|filters?|add to (cart|basket|bag)|(accept|allow|reject|decline)( all| necessary)?( cookies)?|i agree|buy now|checkout|check out|submit|sign in|log in)$/;
 function pageCommand(text){
+  if(text.length > 400) return null;   // a command is short
   if(!addon || parseFloat(addon.version) < 1.7) return null;
   const say = text.trim().toLowerCase().replace(/[’]/g, "'").replace(/^((hey|ok|okay)[ ,]+)?(jarvis[ ,]+)?/, '').replace(/^(please|can you|could you)\s+/, '').replace(/[.,!?\s]+$/, '').replace(/[ ,]+(please|for me|sir|jarvis)$/, '');
   let m;
@@ -3205,7 +3259,7 @@ function openSettings(input){
 // The relay makes these on its own timer. Here you switch them on, and he reads the latest one aloud. Asking for it
 // never goes to Claude: the words are fetched from the relay and spoken in his usual voice.
 const BRIEF_ASK = /^(?:(?:hey|ok|okay)[ ,]+)?(?:jarvis[ ,]+)?(?:(?:please|can you|could you|go ahead and)\s+)*(?:(?:read|play|give|tell|get|let'?s hear|hear|what'?s|what is|is)\s+)?(?:me\s+)?(?:(?:my|the|today'?s|this morning'?s|this afternoon'?s)\s+)?(?:latest\s+)?(?:(?:morning|closing|close|afternoon|after[- ]market|market close|daily|news)\s+)*brief(?:ing)?(?:\s+(?:please|now|again|for me|ready|to me|sir|jarvis))*$/i;
-const asksForBrief = text => BRIEF_ASK.test(text.trim().replace(/[.,!?\s]+$/, '').replace(/[’]/g, "'"));
+const asksForBrief = text => text.length < 200 && BRIEF_ASK.test(text.trim().replace(/[.,!?\s]+$/, '').replace(/[’]/g, "'"));
 const BRIEF_ON = 'jarvis_briefs', BRIEF_HEARD = 'jarvis_brief_heard', briefTag = b => `${b.id}-${b.made}`;
 let briefs = null, briefBusy = false;   // briefs: the relay's last answer
 async function askBriefs(name, body){

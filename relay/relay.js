@@ -12,7 +12,7 @@
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 8;                                  // shown on the relay's own page, to see that an update arrived
+const VERSION = 9;                                  // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -40,13 +40,16 @@ const devicesOf = env => String(env.DEVICES || '').split(/[\s,]+/).map(d => d.sp
 
 // Two proofs that this is your phone: a secret kept in JARVIS's encrypted vault, and a signature
 // made with a key that can be used on the phone but not copied off it.
-async function checkPhone(request, path, body, env){
+async function whichPhone(request, env){   // from the headers alone, so a stranger's upload is never read
   const h = name => request.headers.get(`x-jarvis-${name}`) || '';
   const time = h('time'), nonce = h('nonce');
   if(!h('secret') || !h('sign') || !/^\d{10}$/.test(time) || !/^[\w-]{20,40}$/.test(nonce)) refuse(401, 'This request was not signed by JARVIS.');
   const print = await sha256(text(h('secret')));
   const device = devicesOf(env).find(d => d[2] === print);
   if(!device) refuse(403, 'This phone is not on the relay\'s list. Add its code to DEVICES in Cloudflare.');
+  return { device, h, time, nonce };
+}
+async function checkPhone(request, path, body, { device, h, time, nonce }){
   let good = false;
   try{
     const key = await crypto.subtle.importKey('raw', unb64url(device[1]), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
@@ -107,9 +110,10 @@ function usageIn(s, last){
 const ROUTES = {
   'POST /claude': async (env, body) => {
     let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){ refuse(400, 'That was not a valid request.'); }
+    if(!q || typeof q !== 'object' || !Array.isArray(q.messages) || q.tools !== undefined && !Array.isArray(q.tools)) refuse(400, 'That was not a valid request.');
     const price = Object.hasOwn(CLAUDE, q.model) && CLAUDE[q.model];
     if(!price) refuse(400, 'The relay does not allow that Claude model.');
-    if(Object.keys(q).some(k => !CLAUDE_FIELDS.includes(k)) || q.stream !== true || !(q.max_tokens > 0 && q.max_tokens <= MAX_TOKENS)) refuse(400, 'The relay does not allow that request.');
+    if(Object.keys(q).some(k => !CLAUDE_FIELDS.includes(k)) || q.stream !== true || !Number.isInteger(q.max_tokens) || !(q.max_tokens > 0 && q.max_tokens <= MAX_TOKENS)) refuse(400, 'The relay does not allow that request.');
     let searches = 0;
     for(const t of q.tools || []){
       if(!t || !t.type) continue;   // JARVIS's own tools, which run on the phone
@@ -125,7 +129,7 @@ const ROUTES = {
   'POST /speak': async (env, body, voice) => {
     let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){ refuse(400, 'That was not a valid request.'); }
     if(!/^[A-Za-z0-9]{2,40}$/.test(voice)) refuse(400, 'That is not a voice.');
-    if(!Object.hasOwn(VOICE, q.model_id) || typeof q.text !== 'string' || !q.text || q.text.length > 2000) refuse(400, 'The relay does not allow that voice request.');
+    if(!q || !Object.hasOwn(VOICE, q.model_id) || typeof q.text !== 'string' || !q.text || q.text.length > 2000) refuse(400, 'The relay does not allow that voice request.');
     return { url: `https://api.elevenlabs.io/v1/text-to-speech/${voice}`, headers: { 'content-type': 'application/json', accept: 'audio/mpeg', 'xi-api-key': env.ELEVEN_KEY }, body, cost: q.text.length * VOICE[q.model_id] / 1000 };
   },
   'POST /hear': async (env, body, _, request) => {
@@ -325,6 +329,7 @@ async function noteRoutes(request, env, path, body, nonce){
   if(!Number.isInteger(since) || since < 0 || !Array.isArray(put) || put.length > 400) bad();
   for(const p of put) if(!p || !plain(p.id, 40) || !Number.isInteger(p.base) || p.base < 0 || !plain(p.data, NOTE_BYTES)) bad();
   if(new Set(put.map(p => p.id)).size !== put.length) bad();
+  if(body.byteLength > 1.9e6) refuse(413, 'That is too much in one go.');   // the most the database takes in one step
   if(put.length){
     const size = await run(() => env.DB.prepare('SELECT (SELECT COUNT(*) FROM notes WHERE book = ?1) AS n, (SELECT COUNT(DISTINCT book) FROM notes WHERE book != ?1) AS books').bind(q.book).first());
     if(size.n + put.length > NOTE_ROWS || !size.n && size.books >= NOTE_BOOKS) refuse(413, 'There is no more room for notes on the relay.');
@@ -343,9 +348,9 @@ async function noteRoutes(request, env, path, body, nonce){
 async function relay(request, env, ctx, path){
   if(!env.DB) refuse(503, 'The relay has no database yet. Add a D1 database named DB in Cloudflare.');
   if(Number(request.headers.get('content-length')) > 8e6) refuse(413, 'That is too large.');
-  const body = await request.arrayBuffer();
+  const phone = await whichPhone(request, env), body = await request.arrayBuffer();
   if(body.byteLength > 8e6) refuse(413, 'That is too large.');
-  const nonce = await checkPhone(request, path, body, env);
+  const nonce = await checkPhone(request, path, body, phone);
   if(Math.random() < 0.02) ctx.waitUntil(tidy(env));
 
   if(request.method === 'GET' && path === '/status'){
@@ -403,7 +408,7 @@ export default {
     if(request.method === 'GET' && pathname === '/'){   // open the relay's address in a browser to see what is left to set up
       const line = (ok, what) => `${ok ? '[done]   ' : '[to do]  '}${what}`;
       return new Response([`JARVIS relay is running. Version ${VERSION}.`, '', line(env.ANTHROPIC_KEY, 'ANTHROPIC_KEY'), line(env.ELEVEN_KEY, 'ELEVEN_KEY'), line(env.DB, 'Database named DB'),
-        line(devicesOf(env).length, 'DEVICES (your phone\'s code)')].join('\n'), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
+        line(devicesOf(env).length, 'DEVICES (your phone\'s code)')].join('\n'), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
     }
     if(origin !== allowed) return new Response('Not for you.', { status: 403 });
     const cors = { 'access-control-allow-origin': allowed, vary: 'Origin' };
@@ -414,7 +419,7 @@ export default {
     catch(e){ res = new Response(e instanceof Refused ? e.message : 'The relay had a problem.', { status: e.status || 500, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-jarvis-relay': 'refused' } }); }
     res = new Response(res.body, res);
     for(const k in cors) res.headers.set(k, cors[k]);
-    res.headers.set('access-control-expose-headers', 'x-jarvis-relay');
+    res.headers.set('access-control-expose-headers', 'x-jarvis-relay'); res.headers.set('x-content-type-options', 'nosniff');
     return res;
   }
 };
