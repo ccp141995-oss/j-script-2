@@ -15,7 +15,7 @@
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 16;                                 // shown on the relay's own page, to see that an update arrived
+const VERSION = 17;                                 // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -436,6 +436,7 @@ const G_TOOLS = {   // name: [server, check of the arguments]
   create_file: ['drive', a => typeof a.title === 'string' && a.title.trim() && a.title.length <= 100 && (a.parentId === undefined || idOk(a.parentId)) && (a.textContent === undefined ? [SHEET, DOC, FOLDER].includes(a.contentMimeType) && a.disableConversionToGoogleType === undefined
     : a.contentMimeType === 'text/plain' && a.disableConversionToGoogleType === true && /^JARVIS backup [\w -]{1,60}$/.test(a.title) && lockedUp(a.textContent)), ['title', 'contentMimeType', 'parentId', 'textContent', 'disableConversionToGoogleType']],
   download_file_content: ['drive', a => idOk(a.fileId), ['fileId']],
+  update_file: ['drive', a => idOk(a.fileId) && (a.title !== undefined || a.parentId !== undefined) && maybe(a.title, v => words(v, 100) && v.trim()) && maybe(a.parentId, v => v === 'root' || idOk(v)), ['fileId', 'title', 'parentId']],   // a new name or another folder, nothing else: its other settings include who may see a file
   trash_file: ['drive', a => idOk(a.fileId), ['fileId']]
 };
 let gPass = null;   // { token, until, from }: Google's hourly pass, kept only in this copy's memory

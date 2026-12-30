@@ -350,7 +350,7 @@
       <p class="note" id="sheetsMsg" aria-live="polite"></p>
       <button class="action main" id="sheetsGo">CONNECT GOOGLE</button>
       <a class="action main" id="sheetsLink" target="_blank" rel="noopener noreferrer" hidden style="display:flex;align-items:center;justify-content:center;min-height:52px;margin:10px 0;border-radius:6px;background:linear-gradient(90deg,#3f6cff,#8a3aff);color:#fff;font-size:15px;font-weight:600;text-decoration:none;">OPEN GOOGLE'S SIGN-IN</a>
-      <p class="note">He uses a Google account of his own, and can read every file in its Drive, including any that you share with it. He can make sheets and documents, and change only the ones he made himself, each with an Undo. He can't share anything, and can't see your own Google account.</p>
+      <p class="note">He uses a Google account of his own, and can read every file in its Drive, including any that you share with it. He can make sheets, documents and folders, and change, move or rename only the ones he made himself, each with an Undo. He can't share anything, and can't see your own Google account.</p>
       <p class="note">To see his calendar in yours: on a computer, open calendar.google.com signed in as JARVIS, open his calendar's settings, and under Share with specific people add your own address with See all event details. Then set a notification for it in your own calendar if you want reminders. He can't invite anyone, and asks for a tap before he removes something.</p>
       <p class="note">When you ask about a file, a sheet or the calendar, the parts he reads go to Claude, so keep private PDFs and account numbers out of his Drive.</p>
       <button class="action" id="sheetsOff" hidden>DISCONNECT</button>
@@ -480,6 +480,8 @@
     </section>
 
     <section class="set-page" data-page="voice" data-title="Voice" hidden>
+      <div class="toggle-row"><span>TAKE YES OR NO BY VOICE</span><div class="switch on" id="voiceOkToggle"></div></div>
+      <p class="note">He asks aloud, and a plain "yes", "go ahead", "carry on" or "undo that" is enough, for things that can be put back. Buying, sending a form, signing in, trusting a new site and anything personal sent for research still need your own tap. Anyone he can hear could say yes, so turn this off around other people or a television.</p>
       <div class="toggle-row"><span>TESTING MODE (nothing sent to ElevenLabs)</span><div class="switch" id="testingToggle"></div></div>
       <p class="note">He neither speaks nor listens, so voice costs nothing. Type instead, or use the mic on your phone's keyboard.</p>
       <h3>LISTENING</h3>
