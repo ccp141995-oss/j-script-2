@@ -308,7 +308,7 @@
       <button class="menu-row" data-open="files"><b>My files</b><span>Your notes and PDFs, for him to look things up in</span></button>
       <button class="menu-row" data-open="sheets"><b>Google</b><span>His own Drive, sheets, documents and calendar</span></button>
       <button class="menu-row" data-open="maps"><b>Maps and weather</b><span>Travel times, places and the forecast</span></button>
-      <button class="menu-row" data-open="research"><b>Overnight research</b><span>Bigger questions, done in Claude on your plan</span></button>
+      <button class="menu-row" data-open="research"><b>Hand-offs to Claude</b><span>Large jobs and research, done on your plan</span></button>
       <button class="menu-row" data-open="notify"><b>Notifications</b><span>When he is finished, or needs you</span></button>
       <button class="menu-row" data-open="music"><b>Music</b><span>Spotify</span></button>
       <button class="menu-row" data-open="voice"><b>Voice</b><span>Listening, speaking and "Hey Jarvis"</span></button>
@@ -382,13 +382,19 @@
       <button class="action" id="pushOff" hidden>TURN OFF</button>
     </section>
 
-    <section class="set-page" data-page="research" data-title="Overnight research" hidden>
+    <section class="set-page" data-page="research" data-title="Hand-offs to Claude" hidden>
       <p class="note" id="researchMsg" aria-live="polite"></p>
       <div id="researchRead" hidden></div>
       <div id="researchList"></div>
-      <div class="toggle-row"><span>SEND BIG QUESTIONS WITHOUT ASKING</span><div class="switch" id="autoResearchToggle"></div></div>
-      <p class="note">When a lookup would cost more than about 5 cents, he gives a short answer and offers the long one as a report. With this on he sends it himself, but never one that seems to have something personal in it: that always waits for your tap.</p>
-      <p class="note">A request goes only when you tap Send, unless you turn on the switch above, and only its own words are sent. It uses your Claude plan, not the paid API. Reports go into his Drive, in a folder named JARVIS research. Share that folder with your own Google account once to open them there too.</p>
+      <div class="toggle-row"><span>HAND OVER LARGE JOBS WITHOUT ASKING</span><div class="switch" id="autoResearchToggle"></div></div>
+      <p class="note">Small things he does himself. Anything large, or a question that would cost more than about 5 cents, goes to a Claude task on your plan instead of the paid API: research, long documents, big sheets, or reworking files in his Drive. Up to three run at once. With this off he asks first. Anything that seems private always waits for your tap, and your private PDFs never go.</p>
+      <p class="note">Only the words of the job go, with the text of any of his files it needs. Documents and sheets come back into his JARVIS folder as new files, so the old ones stay as they were. Reports go into JARVIS research. The runs share your plan's usage. He stops at five a day; to change that, add RESEARCH_LIMIT in Cloudflare, up to 15.</p>
+      <div id="researchNew" hidden>
+        <h3>ONE STEP FOR LARGE JOBS</h3>
+        <p class="note">Your Claude task still has the older instructions, for research only. Copy the new ones, open the JARVIS research task at claude.ai/code/routines, replace all of its instructions with them, and save. Then tap the second button.</p>
+        <button class="action" id="researchCopy2">COPY THE NEW INSTRUCTIONS</button>
+        <button class="action" id="researchPasted">I'VE PASTED THEM IN</button>
+      </div>
       <details id="researchSteps"><summary>Setting it up, about 20 minutes, once</summary>
         <p class="note">1. On GitHub, make a new private repository named jarvis-research, with a README. It stays empty; Claude only asks for one to start in.</p>
         <p class="note">2. At claude.ai/code/routines, make a new task named JARVIS research. Copy the instructions below into it.</p>

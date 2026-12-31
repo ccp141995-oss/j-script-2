@@ -15,7 +15,7 @@
 //   DAILY_LIMIT    (Text)    most you want to spend per day in US dollars; 5 if left out
 // and a D1 database, bound under the name DB, for the running total and the briefs.
 
-const VERSION = 17;                                 // shown on the relay's own page, to see that an update arrived
+const VERSION = 18;                                 // shown on the relay's own page, to see that an update arrived
 const ORIGIN = 'https://ccp141995-oss.github.io';   // the only web address allowed to use this relay
 const TIME_ZONE = 'America/Regina';                 // when "today" starts over
 const CLOCK_SLACK = 120;                            // seconds a request stays valid
@@ -635,7 +635,8 @@ function mapPage(env){
 // The report goes into JARVIS's Drive. Until it is there it is kept here, scrambled, for a week at most.
 const R_WAIT = 6 * 3600000, R_CODE = 12 * 3600000, R_KEEP = 7 * 86400000, R_LIST = 45 * 86400000, R_BYTES = 150000;
 const researchReady = env => /^https:\/\/api\.anthropic\.com\/v1\/claude_code\/routines\/trig_[\w-]{5,80}\/fire$/.test(String(env.RESEARCH_URL || '').trim()) && /^[\w-]{20,400}$/.test(String(env.RESEARCH_TOKEN || '').trim());
-const researchCap = env => { const n = Number(env.RESEARCH_LIMIT); return env.RESEARCH_LIMIT && n >= 0 && n <= 5 ? Math.floor(n) : 2; };
+const researchCap = env => { const n = Number(env.RESEARCH_LIMIT); return env.RESEARCH_LIMIT && n >= 0 && n <= 15 ? Math.floor(n) : 5; };
+const R_ONCE = 3, R_KINDS = ['report', 'doc', 'sheet'], R_MATERIAL = 50000, R_STEPS = 2;   // how many run at once; what may be handed in; how much of your files goes along; which instructions the task needs for more than research
 const rTable = env => env.DB.prepare('CREATE TABLE IF NOT EXISTS research(id TEXT PRIMARY KEY, day TEXT, at INTEGER, state TEXT, code TEXT, topic TEXT, report TEXT, busy INTEGER, info TEXT) WITHOUT ROWID').run();
 const rKey = async env => crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', text(`jarvis-research:${String(env.RESEARCH_TOKEN || '').trim()}`)), 'AES-GCM', false, ['encrypt', 'decrypt']);
 async function rLock(env, id, words){
@@ -645,6 +646,16 @@ async function rLock(env, id, words){
 async function rOpen(env, id, box){ const [iv, data] = String(box).split('.'); return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64url(iv), additionalData: text(id) }, await rKey(env), Uint8Array.from(atob(data), c => c.charCodeAt(0)))); }
 // A report is plain writing. Pictures and web code are taken out, since opening the file could otherwise call on a stranger's site.
 const tidyReport = s => s.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/!\[([^\]\n]{0,300})\]\s?(?:\([^)\n]{0,2000}\)|\[[^\]\n]{0,300}\])/g, '$1').replace(/!\[/g, '[').replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(/<\/?[a-z][^<>\n]{0,2000}>/gi, m => /^<https?:\/\/[^\s<>]+>$/i.test(m) ? m : '').replace(/\n{4,}/g, '\n\n\n').trim();
+// A sheet arrives as rows of text. A formula that would call on another site, or fetch a picture, is turned into plain words.
+function tidyRows(s){
+  const rows = []; let row = [], cell = '', quoted = false; s = s.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '');
+  for(let i = 0; i < s.length; i++){ const c = s[i];
+    if(quoted){ if(c !== '"') cell += c; else if(s[i + 1] === '"'){ cell += '"'; i++; } else quoted = false; }
+    else if(c === '"' && !cell) quoted = true; else if(c === ','){ row.push(cell); cell = ''; } else if(c === '\n'){ row.push(cell); rows.push(row); row = []; cell = ''; } else cell += c; }
+  if(cell || row.length){ row.push(cell); rows.push(row); }
+  const full = rows.filter(x => x.some(c => c.trim())); if(full.length < 2 || full.length > 3000 || full.some(x => x.length > 60)) return '';
+  return full.map(x => x.map(c => { const v = cellOk(c) ? c : `'${c.slice(0, 4999)}`; return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; }).join(',')).join('\n');
+}
 const setInfo = (env, id, state, info) => env.DB.prepare('UPDATE research SET state = ?2, info = ?3, busy = 0 WHERE id = ?1').bind(id, state, JSON.stringify(info)).run();
 async function saveReport(env, id, approve){   // into the Drive. One at a time, and it looks before it makes a second file. Returns Google's question, if it has one
   const now = Date.now(), mine = await env.DB.prepare("UPDATE research SET busy = ?2 WHERE id = ?1 AND state = 'back' AND report IS NOT NULL AND busy < ?3").bind(id, now, now - 120000).run(); if(!mine.meta.changes) return null;
@@ -652,25 +663,25 @@ async function saveReport(env, id, approve){   // into the Drive. One at a time,
   try{
     if(!env.GOOGLE_ID || !env.GOOGLE_SECRET) throw new Error('Google is not set up');
     await briefTables(env);
-    const topic = (await rOpen(env, id, row.topic)).replace(/[^\p{L}\p{N} .,&()%-]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Research', tag = id.slice(0, 6).replace(/[^a-z0-9]/gi, 'x'), title = `${topic} - research ${row.day} ${tag}`;
+    const topic = (await rOpen(env, id, row.topic)).replace(/[^\p{L}\p{N} .,&()%-]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Research', tag = id.slice(0, 6).replace(/[^a-z0-9]/gi, 'x'), plainFile = info.kind === 'doc' || info.kind === 'sheet', title = plainFile ? topic : `${topic} - research ${row.day} ${tag}`;   // a document or sheet you asked for has just its name
     const ask = async (tool, args, ok) => { const got = await googleDo(env, tool, args, ok); if(got.ask) return got; if(got.why) throw Object.assign(new Error(got.why), { sure: got.status < 500 }); return got; };
-    let file = null; if(info.tried) file = ((await ask('search_files', { query: `title contains '${tag}'`, pageSize: 20 })).data.files || []).find(f => f && f.title === title && !f.trashed) || null;   // an earlier try may have worked after all
+    let file = null; if(info.tried) file = ((await ask('search_files', { query: `title contains '${plainFile ? topic : tag}'`, pageSize: 20 })).data.files || []).find(f => f && f.title === title && !f.trashed) || null;   // an earlier try may have worked after all
     if(!file){
-      let folder = await getKept(env, 'research-folder', null);
-      if(!folder){ const made = await ask('create_file', { title: 'JARVIS research', contentMimeType: FOLDER }).catch(() => null); if(made && made.data && idOk(made.data.id)){ folder = made.data.id; await keep(env, 'research-folder', folder); } }
+      let folder = plainFile ? info.folder || null : await getKept(env, 'research-folder', null);
+      if(!folder && !plainFile){ const made = await ask('create_file', { title: 'JARVIS research', contentMimeType: FOLDER }).catch(() => null); if(made && made.data && idOk(made.data.id)){ folder = made.data.id; await keep(env, 'research-folder', folder); } }
       info.tried = true; await env.DB.prepare('UPDATE research SET info = ?2 WHERE id = ?1').bind(id, JSON.stringify(info)).run();
       const words = await rOpen(env, id, row.report), make = kind => ({ title, contentMimeType: kind, textContent: words });
       let got = null, fault = null;
-      for(const args of [{ ...make('text/markdown'), parentId: folder }, make('text/markdown'), make('text/plain')]){
+      for(const args of info.kind === 'sheet' ? [{ ...make('text/csv'), parentId: folder }, make('text/csv')] : [{ ...make('text/markdown'), parentId: folder }, make('text/markdown'), make('text/plain')]){
         if(args.parentId === null) continue;
-        try{ got = await ask('create_file', args, approve); break; }catch(e){ fault = e; if(!e.sure || /quota|storage|disabled|not been used/i.test(e.message)) break; if(args.parentId) await keep(env, 'research-folder', null); }   // only a clear no is worth another wording
+        try{ got = await ask('create_file', args, approve); break; }catch(e){ fault = e; if(!e.sure || /quota|storage|disabled|not been used/i.test(e.message)) break; if(args.parentId && !plainFile) await keep(env, 'research-folder', null); }   // only a clear no is worth another wording
       }
       if(got && got.ask){ await setInfo(env, id, 'back', { ...info, why: 'Google wants your OK first.', ask: true }); return got; }
       if(!got) throw fault; file = got.data;
     }
     if(!file || !idOk(file.id)) throw new Error('Google did not say where the file is.');
     const link = /^https:\/\/(docs|drive)\.google\.com\/[\w\-/?=&.#]{1,300}$/.test(file.viewUrl || '') ? file.viewUrl : '';
-    await env.DB.prepare("UPDATE research SET state = 'saved', report = NULL, busy = 0, info = ?2 WHERE id = ?1").bind(id, JSON.stringify({ url: info.url, file: { id: file.id, name: title, link } })).run(); return null;
+    await env.DB.prepare("UPDATE research SET state = 'saved', report = NULL, busy = 0, info = ?2 WHERE id = ?1").bind(id, JSON.stringify({ url: info.url, kind: info.kind, file: { id: file.id, name: title, link } })).run(); return null;
   }catch(e){ why = String(e.message || 'Google did not answer.').slice(0, 200); }
   await setInfo(env, id, 'back', { ...info, why }); return null;
 }
@@ -689,15 +700,15 @@ async function handIn(request, env, ctx){   // the only thing a stranger can rea
   if(!env.DB || !researchReady(env)) return no(404, 'Nothing here.');
   if(Number(request.headers.get('content-length')) > R_BYTES) return no(413, 'Too long. Shorten the report to under 100,000 characters and send it again.');
   try{
-    const print = await sha256(text(code)), open = await env.DB.prepare("SELECT id FROM research WHERE id = ?1 AND code = ?2 AND state = 'sent' AND at > ?3").bind(id, print, Date.now() - R_CODE).first().catch(() => null);
+    const print = await sha256(text(code)), open = await env.DB.prepare("SELECT id, info FROM research WHERE id = ?1 AND code = ?2 AND state = 'sent' AND at > ?3").bind(id, print, Date.now() - R_CODE).first().catch(() => null);
     if(!open) return no(404, 'Nothing here.');   // the same words whether the job, the code or the time was wrong
     const parts = [], reader = request.body ? request.body.getReader() : null; let size = 0;
     while(reader){ const { done, value } = await reader.read(); if(done) break; size += value.length; if(size > R_BYTES){ reader.cancel().catch(() => {}); return no(413, 'Too long. Shorten the report to under 100,000 characters and send it again.'); } parts.push(value); }
     const all = new Uint8Array(size); let at = 0; for(const p of parts){ all.set(p, at); at += p.length; }
-    let words; try{ words = tidyReport(new TextDecoder('utf-8', { fatal: true }).decode(all)); }catch(e){ return no(400, 'Send the report as plain UTF-8 text.'); }
-    if(words.length < 40) return no(400, 'That report is empty. Send the text of it.');
+    const kind = JSON.parse(open.info || '{}').kind; let words; try{ words = (kind === 'sheet' ? tidyRows : tidyReport)(new TextDecoder('utf-8', { fatal: true }).decode(all)); }catch(e){ return no(400, 'Send it as plain UTF-8 text.'); }
+    if(kind === 'sheet' ? !words : words.length < 40) return no(400, kind === 'sheet' ? 'Send comma-separated rows with a heading row: 2 to 3,000 rows, 60 columns at most.' : 'That report is empty. Send the text of it.');
     const topic = await rOpen(env, id, (await env.DB.prepare('SELECT topic FROM research WHERE id = ?1').bind(id).first()).topic);
-    const box = await rLock(env, id, `# ${topic}\n\nResearched by Claude for JARVIS. Check any figure before relying on it.\n\n${words}`);
+    const box = await rLock(env, id, kind === 'doc' || kind === 'sheet' ? words : `# ${topic}\n\nResearched by Claude for JARVIS. Check any figure before relying on it.\n\n${words}`);
     const took = await env.DB.prepare("UPDATE research SET state = 'back', code = '', report = ?3 WHERE id = ?1 AND code = ?2 AND state = 'sent'").bind(id, print, box).run();   // the code is spent here, so of two at once only one gets in
     if(!took.meta.changes) return no(404, 'Nothing here.');
   }catch(e){ return no(503, 'Not saved. Try once more in a minute.'); }
@@ -707,14 +718,15 @@ async function handIn(request, env, ctx){   // the only thing a stranger can rea
 async function researchRoutes(request, env, path, body, nonce){
   if(path !== '/research') return null; if(request.method !== 'POST') refuse(404, 'The relay does not do that.');
   let q; try{ q = JSON.parse(new TextDecoder().decode(body)); }catch(e){} const bad = () => refuse(400, 'That was not a valid request.'), json = o => Response.json(o, { headers: { 'cache-control': 'no-store' } });
-  if(!q || typeof q !== 'object' || !['list', 'send', 'text', 'save', 'forget'].includes(q.do) || q.do !== 'list' && !/^[\w-]{22}$/.test(q.id)) bad();
-  await setAside(env, nonce, 0); const ready = researchReady(env); await rTable(env); await rTidy(env);
+  if(!q || typeof q !== 'object' || !['list', 'send', 'text', 'save', 'forget', 'steps'].includes(q.do) || !['list', 'steps'].includes(q.do) && !/^[\w-]{22}$/.test(q.id)) bad();
+  await setAside(env, nonce, 0); const ready = researchReady(env); await rTable(env); await rTidy(env); await pTables(env); const steps = await getKept(env, 'research-steps', 1);
   const limit = researchCap(env), now = Date.now(), one = id => env.DB.prepare('SELECT * FROM research WHERE id = ?1').bind(id).first();
   if(q.do === 'list'){
     const { results } = await env.DB.prepare('SELECT id, day, at, state, topic, info FROM research ORDER BY at DESC LIMIT 30').all(), jobs = [];
-    for(const x of results){ let topic = 'Earlier research'; try{ topic = await rOpen(env, x.id, x.topic); }catch(e){} const i = JSON.parse(x.info || '{}'); jobs.push({ id: x.id, at: x.at, topic, state: x.state === 'sent' && now - x.at > R_WAIT ? 'late' : x.state, url: i.url || '', why: i.why || '', ask: !!i.ask, file: i.file || null }); }
-    return json({ ready, limit, today: results.filter(x => x.day === today() && x.state !== 'refused').length, jobs });
+    for(const x of results){ let topic = 'Earlier research'; try{ topic = await rOpen(env, x.id, x.topic); }catch(e){} const i = JSON.parse(x.info || '{}'); jobs.push({ id: x.id, at: x.at, topic, state: x.state === 'sent' && now - x.at > R_WAIT ? 'late' : x.state, url: i.url || '', why: i.why || '', ask: !!i.ask, kind: i.kind || 'report', file: i.file || null }); }
+    return json({ ready, limit, once: R_ONCE, steps, need: R_STEPS, today: results.filter(x => x.day === today() && x.state !== 'refused').length, jobs });
   }
+  if(q.do === 'steps'){ if(!Number.isInteger(q.v) || q.v < 1 || q.v > 50) bad(); await keep(env, 'research-steps', q.v); return json({ steps: q.v }); }   // you said the newer instructions are pasted in
   if(q.do === 'forget'){ await env.DB.prepare('DELETE FROM research WHERE id = ?1').bind(q.id).run(); return json({ ok: true }); }   // its code goes with it. A file already in the Drive stays there
   if(q.do === 'text'){ const row = await one(q.id); if(!row || !row.report) return json({ text: null }); try{ return json({ text: await rOpen(env, q.id, row.report) }); }catch(e){ refuse(409, 'That report was locked with an older token, so it can\'t be opened. It is still in the Claude chat.'); } }
   if(q.do === 'save'){
@@ -723,19 +735,21 @@ async function researchRoutes(request, env, path, body, nonce){
     return got ? json({ ask: askedBy(got) }) : json({ state: row ? row.state : 'gone', why: i.why || '', file: i.file || null });
   }
   if(!ready) refuse(503, 'Research is not set up yet. Add RESEARCH_URL and RESEARCH_TOKEN in Cloudflare.');
-  const topic = typeof q.topic === 'string' ? q.topic.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80) : '', ask = typeof q.ask === 'string' ? q.ask.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim() : ''; if(!topic || ask.length < 8 || ask.length > 2000) bad();
+  const topic = typeof q.topic === 'string' ? q.topic.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80) : '', ask = typeof q.ask === 'string' ? q.ask.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim() : ''; if(!topic || ask.length < 8 || ask.length > 4000) bad();
+  const kind = q.kind === undefined ? 'report' : q.kind, material = q.material === undefined ? '' : typeof q.material === 'string' ? q.material.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim() : null; if(!R_KINDS.includes(kind) || material === null || material.length > R_MATERIAL || q.folder !== undefined && !idOk(q.folder)) bad();
+  if((kind !== 'report' || material) && steps < R_STEPS) refuse(409, 'The scheduled task needs its new instructions first. They are in Settings, under Hand-offs to Claude.');
   const code = b64url(crypto.getRandomValues(new Uint8Array(32)));   // written down before it is sent, and never sent twice: the start address has no protection against doubles
-  let put; try{ put = await env.DB.prepare(`INSERT INTO research(id, day, at, state, code, topic, busy, info) SELECT ?1, ?2, ?3, 'sent', ?4, ?5, 0, '{}'
-    WHERE (SELECT COUNT(*) FROM research WHERE day = ?2 AND state <> 'refused') < ?6 AND NOT EXISTS(SELECT 1 FROM research WHERE state = 'sent' AND at > ?7)`).bind(q.id, today(), now, await sha256(text(code)), await rLock(env, q.id, topic), limit, now - R_WAIT).run(); }
+  let put; try{ put = await env.DB.prepare(`INSERT INTO research(id, day, at, state, code, topic, busy, info) SELECT ?1, ?2, ?3, 'sent', ?4, ?5, 0, ?9
+    WHERE (SELECT COUNT(*) FROM research WHERE day = ?2 AND state <> 'refused') < ?6 AND (SELECT COUNT(*) FROM research WHERE state = 'sent' AND at > ?7) < ?8`).bind(q.id, today(), now, await sha256(text(code)), await rLock(env, q.id, topic), limit, now - R_WAIT, R_ONCE, JSON.stringify({ kind, ...(q.folder ? { folder: q.folder } : {}) })).run(); }
   catch(e){ if(/unique|constraint/i.test(e.message)) refuse(409, 'That one was already sent.'); throw e; }
-  if(!put.meta.changes) refuse(429, await env.DB.prepare("SELECT 1 AS x FROM research WHERE state = 'sent' AND at > ?1").bind(now - R_WAIT).first() ? 'One is already being researched. Send the next when it is back.' : `That is all for today: ${limit} a day.`);
+  if(!put.meta.changes) refuse(429, (await env.DB.prepare("SELECT COUNT(*) AS n FROM research WHERE state = 'sent' AND at > ?1").bind(now - R_WAIT).first()).n >= R_ONCE ? `Claude has ${R_ONCE} jobs already. Send the next when one is back.` : `That is all for today: ${limit} a day.`);
   let res = null; const no = async why => { await setInfo(env, q.id, 'refused', { why }); await env.DB.prepare("UPDATE research SET code = '' WHERE id = ?1").bind(q.id).run(); refuse(502, why); };
   try{ res = await fetch(String(env.RESEARCH_URL).trim(), { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(25000), headers: { authorization: `Bearer ${String(env.RESEARCH_TOKEN).trim()}`, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'experimental-cc-routine-2026-04-01', 'content-type': 'application/json' },
-    body: JSON.stringify({ text: `JOB: ${q.id}\nCODE: ${code}\nTOPIC: ${topic}\nREQUEST:\n${ask}` }) }); }catch(e){}
+    body: JSON.stringify({ text: `JOB: ${q.id}\nCODE: ${code}\n${steps >= R_STEPS ? `KIND: ${kind}\n` : ''}TOPIC: ${topic}\nREQUEST:\n${ask}${material ? `\n\nMATERIAL:\n${material}` : ''}` }) }); }catch(e){}
   if(res && res.status >= 400 && res.status < 500) await no({ 400: 'Claude did not take it. The scheduled task may be paused.', 401: 'Claude did not accept RESEARCH_TOKEN. Make a new one and put it in Cloudflare.', 403: 'Your Claude plan does not allow this.', 404: 'That scheduled task was not found. Check RESEARCH_URL in Cloudflare.', 429: 'Your Claude plan is at its limit for now. Try again later.' }[res.status] || `Claude refused it (${res.status}).`);
   if(!res || !res.ok) return json({ id: q.id, state: 'sent', url: '', unsure: true });   // it may have started, so it counts, and is not sent again
   const url = ((await res.json().catch(() => ({}))) || {}).claude_code_session_url, link = /^https:\/\/claude\.ai\/code\/session_[\w-]{5,80}$/.test(url || '') ? url : '';
-  await env.DB.prepare("UPDATE research SET info = ?2 WHERE id = ?1 AND state = 'sent'").bind(q.id, JSON.stringify({ url: link })).run();
+  await env.DB.prepare("UPDATE research SET info = ?2 WHERE id = ?1 AND state = 'sent'").bind(q.id, JSON.stringify({ url: link, kind, ...(q.folder ? { folder: q.folder } : {}) })).run();
   return json({ id: q.id, state: 'sent', url: link });
 }
 
