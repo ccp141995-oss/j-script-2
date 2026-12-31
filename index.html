@@ -523,7 +523,7 @@
       <p class="note" id="talkCount"></p>
       <div id="talkList"></div>
       <h3>BACKUP</h3>
-      <p class="note">One file with his memories and personality, your profiles, contacts, routines, instructions and notes, locked with your passcode. PDFs are not in it, private or not, so keep your own copies.</p>
+      <p class="note">One file with his memories and personality, your profiles, contacts, routines, instructions, notes and settings, locked with your passcode. PDFs are not in it, private or not, so keep your own copies. A new browser still needs a few things from you: its code on the relay, fingerprint, notifications and Spotify.</p>
       <div id="driveBox">
         <p class="note" id="driveMsg"></p>
         <div class="toggle-row" id="autoBackupRow"><span>BACK UP TO GOOGLE EACH DAY</span><div class="switch on" id="autoBackupToggle"></div></div>
@@ -536,6 +536,7 @@
       <input type="file" id="memoryFile" accept=".json,application/json" hidden>
       <div id="restoreBox" hidden>
         <input id="restorePass" type="password" autocomplete="off" aria-label="Passcode used for this backup" placeholder="Passcode used for this backup" style="margin-top:8px;">
+        <div class="toggle-row"><span>SET SWITCHES THE SAME TOO</span><div class="switch on" id="restoreSet"></div></div>
         <button class="action" id="restoreGo">RESTORE</button>
       </div>
       <button class="action" id="memoryClear">DELETE ALL MEMORIES</button>

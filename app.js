@@ -1411,14 +1411,14 @@ function renderMemories(){
   draw();
 
   $('memoryBackup').onclick = async ()=>{
-    const all = await backupContents(); if(!all){ memoryMsg('There is nothing to back up yet.'); return; }
+    const all = await backupContents(true); if(!all){ memoryMsg('There is nothing to back up yet.'); return; }
     const file = new Blob([await sealedSmall(all, vaultKey, vaultSalt)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(file);
-    a.download = `jarvis-memory-${new Date().toLocaleDateString('en-CA')}.json`;
+    a.download = `jarvis-backup-${new Date().toLocaleDateString('en-CA')}.json`;
     a.click();
     setTimeout(()=> URL.revokeObjectURL(a.href), 10000);
-    memoryMsg('Backup saved to your downloads. You need your current passcode to open it.');
+    memoryMsg('Backup saved to your downloads. You need your current passcode to open it, so keep a copy off this device too.');
   };
   let picked = null;
   $('memoryRestore').onclick = ()=> $('memoryFile').click();
@@ -1438,10 +1438,11 @@ function renderMemories(){
     try{ if(!f || f.size > 8e6) throw 0; take(await f.text()); memoryMsg(''); }
     catch(err){ picked = null; memoryMsg('That is not a JARVIS backup.'); }
   };
+  $('restoreSet').onclick = ()=> $('restoreSet').classList.toggle('on');
   $('restoreGo').onclick = async ()=>{
     if(!picked) return;
-    let found, talks, manner, people, book, saved, notes, wishes;
-    try{ ({ memories: found, discussions: talks, traits: manner, profiles: people, contacts: book, routines: saved, notes, instructions: wishes } = (await unsealed(picked, $('restorePass').value)).contents); }
+    let found, talks, manner, people, book, saved, notes, wishes, choices;
+    try{ ({ memories: found, discussions: talks, traits: manner, profiles: people, contacts: book, routines: saved, notes, instructions: wishes, settings: choices } = (await unsealed(picked, $('restorePass').value)).contents); }
     catch(err){ memoryMsg(err.name === 'OperationError' ? 'Wrong passcode for this backup.' : 'That backup is damaged, so nothing was restored.'); return; }
     if(state.locked || !Array.isArray(found)) return;
     const have = new Set(memories.map(m => m.text.toLowerCase()));
@@ -1466,9 +1467,11 @@ function renderMemories(){
       .map(t => ({ id: ++traitId, area: t.area, text: t.text.slice(0, TRAIT_MAX), seen: Math.min(SEEN_MAX, Math.max(1, Math.floor(t.seen) || 1)), date: String(t.date || '').slice(0, 10), edited: !!t.edited }));
     await changeMemories(()=>{ memories = memories.concat(fresh); discussions = discussions.concat(freshTalks); traits = traits.concat(freshTraits); profiles = profiles.concat(freshPeople); contacts = contacts.concat(freshBook); routines = routines.concat(freshRoutines); }); drawProfiles(); drawContacts();
     picked = null; $('restorePass').value = ''; $('restoreBox').hidden = true;
+    const set = $('restoreSet').classList.contains('on') ? putSettings(choices) : 0;
+    if(RELAY && keys.relay && keys.relay.on) for(const look of [checkSheets, checkMaps, ()=> checkResearch(true)]) Promise.resolve().then(look).catch(()=>{});   // these live on the relay, so only need finding again
     if(typeof wishes === 'string' && wishes.trim() && !keys.baseInstructions){ keys.baseInstructions = wishes.slice(0, 20000); await saveVault().catch(()=>{}); fillSettings(); }
     const back = [], not = []; for(const n of (Array.isArray(notes) ? notes : []).slice(0, FILE_LIMIT)){ if(!n || typeof n.name !== 'string' || typeof n.text !== 'string' || !n.text.trim()) continue; const name = n.name.slice(0, 60), got = await addFile(new File([n.text], `${name}.md`), false, text => memoryMsg(`${name}: ${text}`)); if(state.locked) return; (got && got.ok ? back : not).push(name); }
-    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}${freshTalks.length ? ` and ${freshTalks.length} ${freshTalks.length === 1 ? 'discussion' : 'discussions'}` : ''}${freshTraits.length ? `, plus ${freshTraits.length} personality ${freshTraits.length === 1 ? 'trait' : 'traits'}` : ''}${freshPeople.length ? `, plus ${freshPeople.length} ${freshPeople.length === 1 ? 'profile' : 'profiles'}` : ''}${freshBook.length ? `, plus ${freshBook.length} ${freshBook.length === 1 ? 'contact' : 'contacts'}` : ''}${freshRoutines.length ? `, plus ${freshRoutines.length} ${freshRoutines.length === 1 ? 'routine' : 'routines'}` : ''}${back.length ? `, plus your notes: ${listed(back)}` : ''}.${not.length ? ` Not added: ${listed(not)}.` : ''}`);
+    memoryMsg(`Restored ${fresh.length} ${fresh.length === 1 ? 'note' : 'notes'}${freshTalks.length ? ` and ${freshTalks.length} ${freshTalks.length === 1 ? 'discussion' : 'discussions'}` : ''}${freshTraits.length ? `, plus ${freshTraits.length} personality ${freshTraits.length === 1 ? 'trait' : 'traits'}` : ''}${freshPeople.length ? `, plus ${freshPeople.length} ${freshPeople.length === 1 ? 'profile' : 'profiles'}` : ''}${freshBook.length ? `, plus ${freshBook.length} ${freshBook.length === 1 ? 'contact' : 'contacts'}` : ''}${freshRoutines.length ? `, plus ${freshRoutines.length} ${freshRoutines.length === 1 ? 'routine' : 'routines'}` : ''}${back.length ? `, plus your notes: ${listed(back)}` : ''}${set ? `, plus ${set} ${set === 1 ? 'setting' : 'settings'}` : ''}.${not.length ? ` Not added: ${listed(not)}.` : ''}`);
   };
   const clear = $('memoryClear');
   let armed = null;
@@ -3722,16 +3725,40 @@ function drawPush(words){
 }
 if('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e =>{ if(!e.data || !['push', 'tapped'].includes(e.data.jarvis) || state.locked) return; if(e.data.kind === 'research') checkResearch(); if(e.data.jarvis === 'tapped') closeDrawer(); });
 // ----- backups to his Drive: once a day if something changed. Scrambled here with your passcode before anything leaves, and a
-// private PDF is never part of it, nor is any other PDF: only his memory, your profiles, contacts, routines and instructions, and your notes.
+// private PDF is never part of it, nor is any other PDF: only his memory, your profiles, contacts, routines, instructions and settings, and your notes.
 const BACKUP = 'jarvis_backup';
 let backingUp = null;
 const lastBackup = ()=>{ try{ return JSON.parse(localStorage.getItem(BACKUP)) || {}; }catch(e){ return {}; } };
 const noteBackup = o =>{ try{ localStorage.setItem(BACKUP, JSON.stringify({ ...lastBackup(), ...o })); }catch(e){} drawBackup(); };
 function backupTag(){ let v = lastBackup().tag; if(!/^[a-z0-9]{4}$/.test(v || '')){ v = [...crypto.getRandomValues(new Uint8Array(4))].map(n => 'abcdefghjkmnpqrstuvwxyz23456789'[n % 31]).join(''); try{ localStorage.setItem(BACKUP, JSON.stringify({ ...lastBackup(), tag: v })); }catch(e){} } return v; }
-async function backupContents(){
+// The switches and menus in Settings, by the id of each control. Not in here: testing mode, which is only for the moment, and
+// anything that can't be copied to another browser (keys, this device's link to the relay, fingerprint, notifications, Spotify).
+const settingIds = ()=> [...SETTINGS.map(d => d.id).filter(id => id !== 'testingToggle' && id !== 'voiceSelect'), 'voiceOkToggle', 'finishToggle', 'autoResearchToggle', 'stayPick'];
+function settingsNow(){
+  const all = { voice: keys.voiceId || '' };
+  for(const id of settingIds()){ const e = document.getElementById(id); all[id] = e.tagName === 'SELECT' ? e.value : e.classList.contains('on'); }
+  return all;
+}
+function putSettings(all){   // works each control as a tap would. Returns how many changed
+  let n = 0; if(!all || typeof all !== 'object') return n;
+  for(const id of settingIds()){
+    if(!Object.hasOwn(all, id)) continue;
+    const e = document.getElementById(id), v = all[id];
+    if(e.tagName === 'SELECT'){ if(e.value === v || ![...e.options].some(o => o.value === v)) continue; e.value = v; e.dispatchEvent(new Event('change', { bubbles: true })); }
+    else { if(typeof v !== 'boolean' || e.classList.contains('on') === v) continue; e.click(); }
+    n++;
+  }
+  if(/^[A-Za-z0-9]{3,40}$/.test(all.voice || '') && all.voice !== keys.voiceId){
+    keys.voiceId = all.voice; try{ localStorage.setItem('fin_voice_id', all.voice); }catch(e){}
+    const pick = document.getElementById('voiceSelect'); if([...pick.options].some(o => o.value === all.voice)) pick.value = all.voice;
+    n++;
+  }
+  return n;
+}
+async function backupContents(now){   // now: you asked for it, so settings alone are worth keeping
   const notes = []; for(const f of files) if(f.notes === true && !f.local) notes.push({ name: f.name, text: writeNotes((await textsOf(f)).notes) });
   const all = { memories, discussions, traits, profiles, contacts, routines, instructions: keys.baseInstructions || '', notes };
-  return Object.values(all).some(v => v.length) ? all : null;
+  return now || Object.values(all).some(v => v.length) ? { ...all, settings: settingsNow() } : null;
 }
 const driveJob = ()=>{ const abort = new AbortController(); setTimeout(()=> abort.abort(), 90000); return { abort, status: '' }; };
 const cantChange = e => /permission|denied|refused|forbidden|not found|insufficient|scope/i.test(e.message || '');
@@ -3746,7 +3773,7 @@ async function driveFolder(t, name){
 function backUp(now){ return backingUp = backingUp || backUpNow(now).finally(()=>{ backingUp = null; }); }
 async function backUpNow(now){   // now: you asked for it, so it may put a question to you
   if(!sheetsOn) throw new Error('Google is not connected. See Settings, under Google');
-  const lock = vaultKey, salt = vaultSalt, gone = ()=>{ if(lock !== vaultKey || state.locked) throw new Error('JARVIS is locked'); }, all = await backupContents(); gone(); if(!all) return false;
+  const lock = vaultKey, salt = vaultSalt, gone = ()=>{ if(lock !== vaultKey || state.locked) throw new Error('JARVIS is locked'); }, all = await backupContents(now); gone(); if(!all) return false;
   const day = new Date().toLocaleDateString('en-CA'), print = url64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode((fileKey || '') + JSON.stringify(all)))).slice(0, 22);
   if(!now && lastBackup().print === print){ noteBackup({ day, why: '' }); return true; }   // nothing new since the last one
   const box = await sealedSmall(all, lock, salt); gone(); if(box.length > 6.4e6) throw new Error('your notes are too big for one backup. Use Back up to this device instead');
