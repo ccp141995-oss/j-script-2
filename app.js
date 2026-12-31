@@ -930,7 +930,7 @@ function trimPast(){
 function saveHistorySoon(){ clearTimeout(pastTimer); pastTimer = setTimeout(saveHistory, 600); }
 async function saveHistory(){
   clearTimeout(pastTimer); if(state.locked || !vaultKey || !pastReady) return; trimPast();
-  const now = { past, tabs: tabs.map(q => ({ id: q.id, n: q.n, u: q.u, title: q.title, module: q.module, used: q.used })), fresh: freshFrom, waiting: unanswered(), tasks: tasksNow() }, text = JSON.stringify(now), key = vaultKey, salt = vaultSalt; if(text === pastSaved) return;
+  const now = { past, tabs: tabs.map(q => ({ id: q.id, n: q.n, u: q.u, title: q.title, module: q.module, used: q.used })), fresh: freshFrom, trip: tripNote(), waiting: unanswered(), tasks: tasksNow() }, text = JSON.stringify(now), key = vaultKey, salt = vaultSalt; if(text === pastSaved) return;
   try{ const box = await sealed(JSON.parse(text), key, salt); if(key === vaultKey || state.locked){ localStorage.setItem(PAST, box); pastSaved = text; } }catch(e){ log(`Chat history: ${e.message}`, 'warn'); }
 }
 var awaited = null;   // a question from before he was closed, while the relay is asked whether it has the answer
@@ -1036,7 +1036,7 @@ async function loadHistory(){
     const v = JSON.parse(localStorage.getItem(PAST));
     if(v){
       const old = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv) }, key, unb64(v.data)))); if(key !== vaultKey || state.locked) return;
-      freshFrom = Number(old.fresh) || 0; const wait = old.waiting; 
+      freshFrom = Number(old.fresh) || 0; if(state.keepHistory) tripBack(old.trip); const wait = old.waiting; 
 const asked = state.keepHistory && wait && typeof wait.text === 'string' && Date.now() - wait.at < 86400000 && !pendingAsk && !turn ? { at: wait.at, text: wait.text.slice(0, 2000), ...(isHold(wait.hold) ? { hold: wait.hold } : {}) } : null;
       opened = ()=> takeUp(asked, old.tasks);
       past = [...(old.past || []).filter(q => q && q.at > 0 && Array.isArray(q.said) && Array.isArray(q.pages)), ...past];
@@ -3366,7 +3366,8 @@ async function jobSteps(J, t, w, undo, done, live){
 // to Claude: rounded to about a hundred metres for places and weather, exact for a route. Google doesn't let its answers be kept, so they aren't put in the chat history.
 var mapsOn = !!RELAY && localStorage.getItem('jarvis_maps') === '1';
 const MAPS_RULES = `
-Maps and weather: use use_maps, not search_web, for how long a trip takes, for finding shops, restaurants and other places with their hours or phone number, and for the weather up to a week ahead. Leave out from or near when it is where they are now. Say one short line as you do; the answer follows by itself. If they are lost, took a detour, or ask where to turn, use kind turns, with to set to where they were heading if you know it from the conversation; if you don't know, ask. If they ask to see the map with you or in your window, set show. To navigate, or to open it in Google Maps, use open_directions as before. You can't follow them along the way or call out turns as they come, so don't offer to.`;
+Maps and weather: use use_maps, not search_web, for how long a trip takes, for finding shops, restaurants and other places with their hours or phone number, and for the weather up to a week ahead. Leave out from or near when it is where they are now. Say one short line as you do; the answer follows by itself. If they are lost, took a detour, or ask where to turn, use kind turns, leaving to out if it is the trip named below, otherwise with where they are heading; if you don't know, ask. If they ask to see the map with you or in your window, set show. To set the route and start navigating, use open_directions as before. You can't follow them along the way or call out turns as they come, so don't offer to.`;
+const tripRule = ()=> trip && Date.now() - trip.at < TRIP_KEEP ? `\nThey have a route set ${trip.mode === 'driving' ? 'by car' : `for ${trip.mode}`} to ${trip.saved ? 'their own address' : `"${plain(trip.name).replace(/["<>\n]/g, ' ').slice(0, 80)}"`}, since ${spokenTime(new Date(trip.at))}. Questions about the way, being lost or how much longer are about this trip: use kind turns and leave to out.` : '';
 const MAPS_TOOL = { name: 'use_maps', description: 'Looks up a travel time in current traffic, the next turns, places, or the weather. The answer is said by itself.', input_schema: { type: 'object', properties: {
   kind: { type: 'string', enum: ['route', 'turns', 'places', 'weather'], description: 'route: how long and how far. turns: what to do next from where they are now, for when they are lost, took a detour, or ask about the way.' },
   question: { type: 'string', description: 'What they want to know, complete on its own.' },
@@ -3414,6 +3415,7 @@ async function useMaps(input){
 const townOnly = v => !/\d|,/.test(v);
 // ----- a trip: the last route looked up, kept in memory while JARVIS is unlocked, so you can ask about it on the way
 let trip = null;   // { to, end, name, saved, mode, avoid, fixed, steps: [{ m, say, path }], secs, metres, at, said, link }  fixed: it starts somewhere you named, not where you are
+const TRIP_KEEP = 6 * 3600000;   // how long he goes on knowing where you are heading
 const TRIP_TIME = 1800000, OFF_ROUTE = 120;   // OFF_ROUTE: this many metres from the line, on top of how unsure the phone is, counts as having left it
 function unwind(code){ const out = []; let i = 0, lat = 0, lng = 0; const one = ()=>{ let v = 0, by = 0, b; do{ b = code.charCodeAt(i++) - 63; v |= (b & 31) << by; by += 5; }while(b >= 32 && i < code.length); return v & 1 ? ~(v >> 1) : v >> 1; }; while(i < code.length){ lat += one(); lng += one(); out.push([lat / 1e5, lng / 1e5]); } return out; }   // Google's short way of writing a line
 const LONG_NAMES = [[/\bSt\b/, 'Street'], [/\bAve\b/, 'Avenue'], [/\bRd\b/, 'Road'], [/\bDr\b/, 'Drive'], [/\bBlvd\b/, 'Boulevard'], [/\bCres\b/, 'Crescent'], [/\bPkwy\b/, 'Parkway'], [/\bLn\b/, 'Lane'], [/\bTrl\b/, 'Trail'], [/\bCt\b/, 'Court'], [/\bPl\b/, 'Place'], [/\bTer\b/, 'Terrace']];
@@ -3433,16 +3435,25 @@ function whereOn(steps, here){   // how far along the route a place is: { i, lef
   });
   return best;
 }
+const tripLink = x =>{ const url = new URL('https://www.google.com/maps/dir/?api=1'); url.searchParams.set('destination', x.saved || x.end.text ? x.to : x.name); if(x.end.place) url.searchParams.set('destination_place_id', x.end.place); if(x.from) url.searchParams.set('origin', x.from); url.searchParams.set('travelmode', x.mode); return url.href; };
+// Where you are heading is kept with the encrypted history, so a lock or a closed app on the way doesn't lose it. Only your own words and Google's
+// number for the place are kept: the turns are looked up again.
+const tripNote = ()=> state.keepHistory && trip && Date.now() - trip.at < TRIP_KEEP ? { to: trip.to, asked: trip.asked, end: trip.end, from: trip.from || '', saved: !!trip.saved, mode: trip.mode, avoid: trip.avoid, at: trip.at } : null;
+function tripBack(o){
+  if(trip || !o || typeof o.to !== 'string' || !o.to || !o.end || !(Date.now() - o.at < TRIP_KEEP) || !['driving', 'walking', 'bicycling', 'transit'].includes(o.mode)) return;
+  setTrip({ to: o.to, asked: String(o.asked || ''), end: typeof o.end.place === 'string' ? { place: o.end.place } : { text: o.to }, from: String(o.from || ''), saved: !!o.saved, mode: o.mode, avoid: Array.isArray(o.avoid) ? o.avoid : [], at: o.at });
+}
+function setTrip(o){ trip = { name: o.saved ? 'your address' : o.to, fixed: !!o.from, steps: [], secs: 0, usual: 0, metres: 0, by: '', late: null, said: 0, ...o }; trip.link = tripLink(trip); return trip; }   // a trip whose turns aren't known yet
+const sameEnd = to =>{ const a = plainWords(to), b = trip.asked, c = plainWords(trip.name); return a === b || a.length > 3 && (b.includes(a) || c.includes(a) || b.length > 3 && a.includes(b)); };
 async function planTrip(t, q, here){   // finds the way, and keeps it as the trip
   const old = !q.to && trip, to = old ? trip.to : placeFor(q.to), from = !here && q.from ? placeFor(q.from) : '', saved = old ? trip.saved : /^profile:/i.test(q.to); if(!to || !here && !from) throw Object.assign(new Error('no address'), { said: !q.to && !trip ? 'Where are you heading, Sir?' : "I don't have a street address in that profile, Sir." });
   const mode = ['driving', 'walking', 'bicycling', 'transit'].includes(q.mode) ? q.mode : old ? trip.mode : 'driving', avoid = Array.isArray(q.avoid) ? ['highways', 'tolls', 'ferries'].filter(x => q.avoid.includes(x)) : old ? trip.avoid : []; let end = old ? trip.end : { text: to }, name = old ? trip.name : saved ? 'your address' : to;
   if(!old && here && !saved && townOnly(to)) try{ const p = (await askMaps(t, { do: 'places', words: to, near: { lat: here.lat, lng: here.lng } })).places[0]; if(p && p.id){ end = { place: p.id }; name = p.name || to; if(p.address && !p.address.startsWith(p.name)) name += ` on ${roadWords(p.address.split(',')[0].replace(/^\d+[A-Za-z]?\s+/, ''))}`; } }catch(e){ if(!e.full && e.plain) throw e; }   // "Canadian Tire" means the one near you, not the first on earth
   const leave = q.leave ? whenIs(q.leave) : null, late = leave && !leave.day && leave.d > new Date(Date.now() + 120000) ? leave.d : null;
-  const r = (await askMaps(t, { do: 'route', from: here ? { at: { lat: here.lat, lng: here.lng }, ...(here.heading !== undefined ? { heading: here.heading } : {}) } : { text: from }, to: end, mode, ...(avoid.length ? { avoid } : {}), ...(late ? { leave: late.toISOString() } : {}) })).routes[0]; if(!r || !r.secs) throw Object.assign(new Error('no route'), { said: `Google Maps can't find a way there, Sir. Try it with the town or the street.` });
-  const url = new URL('https://www.google.com/maps/dir/?api=1'); url.searchParams.set('destination', saved || end.text ? to : name); if(end.place) url.searchParams.set('destination_place_id', end.place); if(from) url.searchParams.set('origin', from); url.searchParams.set('travelmode', mode);
-  trip = { to, asked: old ? trip.asked : plainWords(q.to), end, name, saved, mode, avoid, fixed: !!from, steps: (r.steps || []).map(s => ({ m: s.m, say: s.say, path: unwind(s.path) })), secs: r.secs, usual: r.usual, metres: r.metres, by: r.by, late, at: Date.now(), said: 0, link: url.href }; if(mapShown()) showMap(trip, here); return trip;
+  const r = (await askMaps(t, { do: 'route', from: here ? { at: { lat: here.lat, lng: here.lng }, ...(here.heading !== undefined ? { heading: here.heading } : {}) } : { text: from }, to: end, mode, ...(avoid.length ? { avoid } : {}), ...(late ? { leave: late.toISOString() } : {}) })).routes[0]; if(!r || !r.secs) throw Object.assign(new Error('no route'), { said: `Google Maps can't find a way there, Sir. Try it with the town or the street.` }); if(state.locked) throw new DOMException('Locked', 'AbortError');
+  trip = { to, asked: old ? trip.asked : plainWords(q.to), end, name, saved, mode, avoid, from, fixed: !!from, steps: (r.steps || []).map(s => ({ m: s.m, say: s.say, path: unwind(s.path) })), secs: r.secs, usual: r.usual, metres: r.metres, by: r.by, late, at: Date.now(), said: 0 }; trip.link = tripLink(trip); saveHistorySoon(); if(mapShown()) showMap(trip, here); return trip;
 }
-function offerTrip(q){ notices = notices.filter(n => !n.trip); renderTop(); showOnMaps('The route', trip.link); const n = notices[notices.length - 1]; if(n) n.trip = true;
+function offerTrip(q){ notices = notices.filter(n => !n.trip); renderTop(); const link = mapsGo(trip.link, !trip.fixed); notice('The route (Google Maps)', ANDROID && !trip.fixed ? 'Start' : 'Open', ()=> launch(link), 180000); const n = notices[notices.length - 1]; if(n) n.trip = true;
   if(mapsView && trip.steps.length && !mapShown()){ if(q.show === true) showMap(trip); else { notice('the map here', 'Show', ()=> showMap(trip), 180000); notices[notices.length - 1].trip = true; } } }
 async function mapsRoute(t, q){
   if(q.from && /^(here|my location|current location)$/i.test(q.from.trim())) q = { ...q, from: '' }; if(q.from && !placeFor(q.from)) throw Object.assign(new Error('no address'), { said: "I don't have a street address in that profile, Sir." });
@@ -3458,10 +3469,10 @@ function turnsFrom(x, i, left, start){   // the next few turns, as spoken. left:
   return `${text[0].toUpperCase()}${text.slice(1)}.${over ? ` ${side ? `${side}.` : `That's ${x.name}.`}` : ''}`;
 }
 async function mapsTurns(t, q){   // "I'm lost", "where do I go from here", "what's after that"
-  const same = trip && !trip.fixed && Date.now() - trip.at < TRIP_TIME && (!q.to || plainWords(q.to) === trip.asked) && (!q.mode || q.mode === trip.mode) && !(Array.isArray(q.avoid) && q.avoid.some(x => !trip.avoid.includes(x)));
+  const same = trip && !trip.fixed && Date.now() - trip.at < TRIP_TIME && (!q.to || sameEnd(q.to)) && (!q.mode || q.mode === trip.mode) && !(Array.isArray(q.avoid) && q.avoid.some(x => !trip.avoid.includes(x)));
   if(q.ask === 'after' && same && trip.said > 0) return trip.said >= trip.steps.length ? `That was the last turn, Sir. After it you're at ${trip.name}.` : `${turnsFrom(trip, trip.said)} That's by Google Maps, Sir.`;
   const here = await whereAmI(true), at = same ? whereOn(trip.steps, here) : null, off = at && at.off > OFF_ROUTE + Math.min(here.off, 300); let pos = at && !off ? at : null;
-  const known = !!same; if(!pos) await planTrip(t, known ? { ...q, to: '' } : q, here); const x = trip; if(!x.steps.length) return `Google Maps gave no turns for that, Sir. I can open it in Maps instead.`;
+  const known = trip && (!q.to || sameEnd(q.to)); if(!pos) await planTrip(t, known ? { ...q, to: '' } : q, here); const x = trip; if(!x.steps.length) return `Google Maps gave no turns for that, Sir. I can open it in Maps instead.`;
   const start = !pos; pos = pos || { i: 0, left: x.steps[0].m }; offerTrip(q); if(mapShown()) tellMap({ here: [here.lat, here.lng], off: here.off });
   const unsure = here.off > 200 ? ` Your phone can only place you to within ${farFor(here.off)}, so check that against the signs.` : '', togo = pos.left + x.steps.slice(pos.i + 1).reduce((a, s)=> a + s.m, 0), all = x.steps.reduce((a, s)=> a + s.m, 0), secs = start || !all ? x.secs : x.secs * Math.min(1, togo / all);
   if(q.ask === 'other'){
@@ -3490,7 +3501,7 @@ async function showMap(x, here){
 function closeMap(){ if(mapWatch) navigator.geolocation.clearWatch(mapWatch); mapWatch = 0; mapFix = null; mapFollow = false; const me = document.getElementById('mapMe'); me.classList.remove('on'); me.setAttribute('aria-pressed', 'false'); if(mapFrame) removeEventListener('message', mapFrame.heard); mapFrame = null; document.getElementById('mapRoom').replaceChildren(); const was = !mapBox.hidden; mapBox.hidden = true; document.getElementById('mapName').textContent = ''; if(was) keepAwake(); }
 document.getElementById('mapHide').onclick = closeMap;
 document.getElementById('mapMe').onclick = async e =>{ mapFollow = !mapFollow; e.currentTarget.classList.toggle('on', mapFollow); e.currentTarget.setAttribute('aria-pressed', mapFollow); if(!mapFollow) return tellMap({ fit: true }); if(mapFix) return tellMap({ here: [mapFix.p.coords.latitude, mapFix.p.coords.longitude], off: Math.round(mapFix.p.coords.accuracy || 0), follow: true }); try{ const h = await whereAmI(true); tellMap({ here: [h.lat, h.lng], off: h.off, follow: true }); }catch(x){ log(`Map: ${x.message}`, 'warn'); } };
-document.getElementById('mapOpen').onclick = ()=>{ if(trip) launch(trip.link); };
+document.getElementById('mapOpen').onclick = ()=>{ if(trip) launch(mapsGo(trip.link, !trip.fixed)); };
 async function mapsSay(t, q, data){
   const k = url64(crypto.getRandomValues(new Uint8Array(9))), ask = { label: 'Google Maps', abort: t.abort, once: true, system: MAPS_SAY, onText: ()=>{}, messages: [{ role: 'user', content: `It is ${spokenDay(new Date())}, ${spokenTime(new Date())}.\nThe question: ${String(q.question || '').slice(0, 600)}\n\n<maps-${k}>\n${data.slice(0, 12000)}\n</maps-${k}>` }] };
   let text = ''; if(state.cheapSearch && model.claude !== SMALL_MODEL) try{ text = (await callClaude({ ...ask, use: SMALL_MODEL })).text.trim(); }catch(e){ if(t.abort.signal.aborted) throw e; }
@@ -4166,10 +4177,11 @@ function offerForm(t, page, said){   // asks out loud, and with buttons on the p
 // ---------- directions ----------
 const DIRECTIONS_TOOL = {
   name: 'open_directions',
-  description: "Opens Google Maps with a route. Use it whenever they want directions or to navigate somewhere, instead of opening the Maps site. It starts from where they are unless they name a starting point.",
+  description: "Sets a route in Google Maps and, on the phone, starts navigating straight away. Use it whenever they want directions, or to go or navigate somewhere, instead of opening the Maps site. It starts from where they are unless they name a starting point.",
   input_schema: { type: 'object', properties: {
     destination: { type: 'string', description: 'Where to: a place name or address, with the town if you know it. For their own address use profile:NAME, with a name from their saved profiles.' },
     origin: { type: 'string', description: 'Where from, only if they said. Same format.' },
+    preview: { type: 'boolean', description: 'true only if they want to look at the route without setting off.' },
     mode: { type: 'string', enum: ['driving', 'walking', 'bicycling', 'transit'] }
   }, required: ['destination'] }
 };
@@ -4181,16 +4193,17 @@ function placeFor(text){
   const street = get(/street|^(home |mailing |work )?address$/i);
   return street ? [street, get(/^(city|town)$/i), get(/province|state/i), get(/postal|zip/i)].filter(Boolean).join(', ').slice(0, 200) : '';
 }
+// On Android, a link meant for the Maps app itself. Elsewhere, the website. go: start navigating, which Google does only from where you are.
+const mapsGo = (link, go)=> ANDROID ? `intent://${link.slice('https://'.length)}${go && !/travelmode=transit/.test(link) ? '&dir_action=navigate' : ''}#Intent;scheme=https;package=com.google.android.apps.maps;end` : link;
+const ROUTE_WAIT = 4000;   // the exact place and the turns are looked up first, but Maps isn't held up longer than this for them
 async function openDirections(input){
-  const to = placeFor(input.destination), from = placeFor(input.origin), mode = ['driving', 'walking', 'bicycling', 'transit'].includes(input.mode) ? input.mode : '';
+  const to = placeFor(input.destination), from = placeFor(input.origin), mode = ['driving', 'walking', 'bicycling', 'transit'].includes(input.mode) ? input.mode : '', lock = vaultKey;
   if(!to || (input.origin && !from)){ sayAfter('directions', "I don't have a street address in that profile, Sir."); return; }
-  const url = new URL('https://www.google.com/maps/dir/?api=1');
-  url.searchParams.set('destination', to);
-  if(from) url.searchParams.set('origin', from);
-  if(mode) url.searchParams.set('travelmode', mode);
-  // On Android, a link meant for the Maps app itself. Elsewhere, the website.
-  const app = ANDROID ? `intent://${url.href.slice('https://'.length)}#Intent;scheme=https;package=com.google.android.apps.maps;end` : url.href;
-  if(ANDROID){ openInApp(app, `Directions to ${/^profile:/i.test(input.destination) ? 'your address' : to}`, 'Open in Maps'); return; }
+  const saved = /^profile:/i.test(input.destination), rough = setTrip({ to, asked: plainWords(input.destination), end: { text: to }, from, saved, mode: mode || 'driving', avoid: [], at: Date.now() }); let x = rough;
+  if(mapsOn){ const plan = (async ()=> planTrip({ abort: new AbortController(), status: '' }, { to: input.destination, from: input.origin || '', mode }, from ? null : await whereAmI(true)))().catch(e =>{ log(`The route: ${e.message}`, 'warn'); return null; }); x = await Promise.race([plan, new Promise(r => setTimeout(r, ROUTE_WAIT, null))]) || rough; }
+  if(state.locked || lock !== vaultKey) return; saveHistorySoon();
+  const app = mapsGo(x.link, !from && input.preview !== true);
+  if(ANDROID){ openInApp(app, `Directions to ${saved ? 'your address' : x.name}`, input.preview === true || from ? 'Open in Maps' : 'Start in Maps'); return; }
   if(addon && parseFloat(addon.version) >= 1.5){
     const a = await askAddon('maps', { destination: to, origin: from, mode, front: true }, 6000).catch(()=> null);
     if(a && a.ok) return;
@@ -4878,7 +4891,7 @@ Your settings: ${SETTINGS.map(d => `${d.name}: ${settingNow(d)}${choices(documen
 function talkRequest(text, follow){
   const running = searches.filter(t => !t.done).map(t => t.topic);
   return {
-    system: systemPrompt((state.webLookup ? TALK_RULES : '') + (addon ? PAGE_RULES : '') + APP_RULES + SETTINGS_RULES + (files.length ? FILES_RULES : '') + (sheetsOn ? SHEETS_RULES + DOCS_RULES + TIDY_RULES + (calOn ? CAL_RULES : '') + (driveAll ? DRIVE_RULES : canLook() ? DRIVE_RULES.replace('every file in your own Google Drive, including files the user or someone else put there or shared with you', 'the files you made in your own Google Drive, such as research reports') : '') : '') + (mapsOn ? MAPS_RULES : '') + jobRules() + (spotify && spotify.refresh ? MUSIC_RULES : '') + (memoryOn ? MEMORY_RULES + DISCUSSION_RULES : '') + (styleOn ? STYLE_RULES : ''),
+    system: systemPrompt((state.webLookup ? TALK_RULES : '') + (addon ? PAGE_RULES : '') + APP_RULES + SETTINGS_RULES + (files.length ? FILES_RULES : '') + (sheetsOn ? SHEETS_RULES + DOCS_RULES + TIDY_RULES + (calOn ? CAL_RULES : '') + (driveAll ? DRIVE_RULES : canLook() ? DRIVE_RULES.replace('every file in your own Google Drive, including files the user or someone else put there or shared with you', 'the files you made in your own Google Drive, such as research reports') : '') : '') + (mapsOn ? MAPS_RULES + tripRule() : '') + jobRules() + (spotify && spotify.refresh ? MUSIC_RULES : '') + (memoryOn ? MEMORY_RULES + DISCUSSION_RULES : '') + (styleOn ? STYLE_RULES : ''),
       liveState() + memoryPrompt() + (running.length ? `\nSearches already running: ${running.join('; ')}. Do not start them again; if asked, say you are still checking.` : '')),
     messages: [...chatLog, { role: 'user', content: text + (follow ? FOLLOW_NOTE : '') + (state.webLookup && Math.random() < REMARK_CHANCE ? REMARK_NOTE : '') }],
     tools: [...(state.webLookup ? [searchTool()] : []), ...(addon ? [PAGE_TOOL()] : []), DIRECTIONS_TOOL, APP_TOOL, CONTACT_TOOL, ...SETTINGS_TOOLS, ...(files.length ? [FILES_TOOL] : []), ...(files.some(f => f.notes) ? [NOTES_TOOL, PDF_TOOL] : []), ...(mapsOn ? [MAPS_TOOL] : []), ...(sheetsOn ? [SHEETS_TOOL, DOCS_TOOL, TIDY_TOOL, ...(calOn ? [CAL_TOOL] : []), ...(canLook() ? [DRIVE_TOOL] : [])] : []), ...(jobsOn() ? [HAND_TOOL] : researchOn ? [RESEARCH_TOOL] : []), ...(spotify && spotify.refresh ? [MUSIC_TOOL] : []), ...(memoryOn ? [...MEMORY_TOOLS, DISCUSSION_TOOL] : []), ...(styleOn ? [STYLE_TOOL] : [])]
